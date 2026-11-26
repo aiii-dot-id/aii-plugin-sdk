@@ -52,7 +52,12 @@ func memoryNormal(text string) string {
 }
 
 func (h *harness) answerMemory(op string, arguments json.RawMessage) (json.RawMessage, json.RawMessage) {
-	if !h.memGranted {
+	if h.callPolicy != nil {
+		if reason, detail := h.callDenial(op, "ring4.memory", h.memGranted); reason != "" {
+			h.observe("%s -> denied (%s)", op, detail)
+			return nil, deny(detail, reason)
+		}
+	} else if !h.memGranted {
 		h.observe("%s -> denied (run with -grant memory)", op)
 		return nil, deny("memory is not granted in this harness run (aiisdk test -grant memory)", "POLICY_DENY")
 	}

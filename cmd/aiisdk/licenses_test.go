@@ -13,9 +13,10 @@ import (
 
 func TestPackagePreservesLicenseFiles(t *testing.T) {
 	dir := t.TempDir()
-	install := map[string][]byte{"plugin.wasm": []byte("fixture")}
+	root := rootWith(t, map[string][]byte{"plugin.wasm": []byte("fixture")})
+	install := root.files
 	before := aiiospkg.PackageHash(install)
-	if err := addLicenseFiles(install, dir); err != nil || len(install) != 1 || aiiospkg.PackageHash(install) != before {
+	if err := addLicenseFiles(root, dir); err != nil || len(install) != 1 || aiiospkg.PackageHash(install) != before {
 		t.Fatalf("absent optional notices changed package: %v", err)
 	}
 	want := map[string][]byte{
@@ -31,7 +32,7 @@ func TestPackagePreservesLicenseFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "private-notes.txt"), []byte("not a package input"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := addLicenseFiles(install, dir); err != nil {
+	if err := addLicenseFiles(root, dir); err != nil {
 		t.Fatal(err)
 	}
 	if len(install) != 4 {
@@ -57,7 +58,7 @@ func TestPackageRefusesNonregularLicenseFiles(t *testing.T) {
 			if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := addLicenseFiles(map[string][]byte{}, dir); err == nil || !strings.Contains(err.Error(), "regular file") {
+			if err := addLicenseFiles(newInstallRoot(), dir); err == nil || !strings.Contains(err.Error(), "regular file") {
 				t.Fatalf("directory accepted: %v", err)
 			}
 		})
@@ -70,7 +71,7 @@ func TestPackageRefusesNonregularLicenseFiles(t *testing.T) {
 			if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
 				t.Skipf("symlink unavailable: %v", err)
 			}
-			if err := addLicenseFiles(map[string][]byte{}, dir); err == nil || !strings.Contains(err.Error(), "regular file") {
+			if err := addLicenseFiles(newInstallRoot(), dir); err == nil || !strings.Contains(err.Error(), "regular file") {
 				t.Fatalf("symlink accepted: %v", err)
 			}
 		})

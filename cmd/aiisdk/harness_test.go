@@ -127,6 +127,7 @@ func TestHarnessNetworkByScope(t *testing.T) {
 // its grant.
 func TestHarnessListsKeysAndEmbedsDeterministically(t *testing.T) {
 	h, _ := newHarness2([]string{"kv", "embeddings"})
+	h.callPolicy = &packageCallPolicy{tier: "T1", surface: []string{kvCapability, embeddingsCapability}}
 	for _, k := range []string{"m:2", "m:1", "x:1"} {
 		h.answer("invoke.call", json.RawMessage(`{"operation":"kv.put","target":{"key":"`+k+`"},"arguments":{"value":"v"}}`))
 	}
@@ -155,6 +156,7 @@ func TestHarnessListsKeysAndEmbedsDeterministically(t *testing.T) {
 		t.Fatalf("vectors are unit length, got %v", norm)
 	}
 	bare, _ := newHarness2([]string{"kv"})
+	bare.callPolicy = &packageCallPolicy{tier: "T1", surface: []string{kvCapability, embeddingsCapability}}
 	if _, errObj := bare.answer("invoke.call", json.RawMessage(`{"operation":"embeddings.create","arguments":{"input":["x"]}}`)); !strings.Contains(string(errObj), "POLICY_DENY") {
 		t.Fatalf("ungranted embeddings must be denied, got %s", errObj)
 	}

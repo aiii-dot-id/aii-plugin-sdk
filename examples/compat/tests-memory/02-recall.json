@@ -1,0 +1,11 @@
+{
+  "name": "An authorized internal read retrieves the same record",
+  "operation": "recall",
+  "arguments": {
+    "id": "hm_1"
+  },
+  "expect": {
+    "status": "succeeded",
+    "result_contains": "fixture sentinel"
+  }
+}

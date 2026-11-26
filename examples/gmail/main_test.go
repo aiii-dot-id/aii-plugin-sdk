@@ -190,10 +190,11 @@ type standIn struct {
 	asked  []string
 	// settings the channel operations read besides the handle, and the plugin's
 	// kv (nil: not granted, so every kv call is denied).
-	topic  string
-	extra  map[string]any // more settings values (the send window's)
-	kv     map[string]string
-	kvGets int
+	topic      string
+	extra      map[string]any // more settings values (the send window's)
+	kv         map[string]string
+	kvGets     int
+	failPutKey string
 }
 
 func (h *standIn) answer(params json.RawMessage) brokerReply {
@@ -232,6 +233,10 @@ func (h *standIn) answer(params json.RawMessage) brokerReply {
 				return failedWith("KV_NOT_FOUND", nil, "")
 			}
 			return succeededWith(map[string]any{"key": target.Key, "value": v}, "")
+		}
+		if target.Key == h.failPutKey {
+			h.failPutKey = ""
+			return failedWith("FIXTURE_STORAGE_FAULT", nil, "")
 		}
 		var a struct{ Value string }
 		_ = json.Unmarshal(p.Arguments, &a)
@@ -2058,7 +2063,7 @@ func TestTheDeclarations(t *testing.T) {
 				t.Errorf("send: %+v — a channel send waits for no card: a contact is the consent", d)
 			}
 		case d.ID == "gmail.notify" || d.ID == "gmail.sync":
-			if d.OperatorConfirms || d.Effects != sdk.EffectsReadExternal || !reflect.DeepEqual(d.Capabilities, []string{host, "ring4.kv"}) {
+			if d.OperatorConfirms || d.Effects != sdk.EffectsWriteExternal || !reflect.DeepEqual(d.Capabilities, []string{host, "ring4.kv"}) {
 				t.Errorf("%s: %+v — the host calls it, and it keeps the cursor in kv", d.ID, d)
 			}
 		case d.ID == "gmail.setup":

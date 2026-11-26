@@ -25,5 +25,10 @@ its own. The operator grants `memory` and `interactions` in
 
 The cases run with no grant, so every operation meets its wall and says
 so; `spin` is refused before it spins. The stand-in host serves no
-interaction history, and says that by its own code. The granted paths
-are the host suite's to prove, against the real broker.
+interaction history, and says that by its own code. Run the packaged plugin with a temporary memory grant to check an authorized
+write and read, a write denied by its operation's declared effect, and the
+absence of a second record after that denial.
+
+    aiisdk test -grant memory -cases tests-memory
+
+The host suite covers persistence, activation and the real interaction ledger.

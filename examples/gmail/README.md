@@ -173,6 +173,17 @@ every one of them. Until then the next call reads from the old cursor and offers
 them again — the host records an arrival once by id, so a repeated offer costs
 nothing, and one the host refused is not lost.
 
+A structured Gmail response that identifies an individual message as missing
+produces a notice with the stable ID `missing:<message-id>` (a SHA-256 digest replaces long IDs
+to fit the host record). This also applies
+during inbox backfill. The notice and its neighboring arrivals follow the same
+acknowledgement rule. Other failed or mismatched message reads leave the
+affected history record for retry. Earlier complete records can still be
+delivered. An acknowledged batch advances the backfill timestamp even if the
+next remote read fails. When more mail remains, a push requests redelivery
+with HTTP 503. A scheduled sync can resume on a later push or the next
+30-minute sync tick.
+
 **What an arrival is.** The message's From, Subject and Date, its text bounded
 to 4 KiB with the route to the rest (`gmail.read message_id offset`), its
 attachments by name — mail other people wrote, which the host frames as

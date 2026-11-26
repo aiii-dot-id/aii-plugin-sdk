@@ -237,7 +237,7 @@ func TestOneCallTakesInAtMostSixMessagesAndAsksForMore(t *testing.T) {
 }
 
 // Only the inbox's new mail is offered: not what the mailbox sent, not drafts,
-// and a message deleted since is skipped, not an error.
+// and a message deleted since produces a gap notice, not a fabricated mail.
 func TestOnlyNewInboxMailIsOffered(t *testing.T) {
 	g, h, p := inbox(t)
 	sent := g.put(&stored{id: "19am1000000001", thread: "t1", labels: []string{"SENT"}, fields: []field{{"From", me}}, payload: part("text/plain", "", nil, "mine")})
@@ -251,7 +251,7 @@ func TestOnlyNewInboxMailIsOffered(t *testing.T) {
 	g.historyID = "105"
 	first := p.invoke(h, "gmail.notify", pushArgs([]string{}))
 	got := arrivalsOf(t, first)
-	if want := []string{"19am1000000003"}; !reflect.DeepEqual(ids(got), want) || statusOf(t, first) != 200 {
+	if want := []string{"19am1000000003", "missing:19am1000000099"}; !reflect.DeepEqual(ids(got), want) || statusOf(t, first) != 200 {
 		t.Errorf("offered %v (status %d), want %v and 200 — a message deleted since is no reason to ask for more", ids(got), statusOf(t, first), want)
 	}
 }

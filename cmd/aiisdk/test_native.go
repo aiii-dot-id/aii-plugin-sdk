@@ -13,6 +13,9 @@ import (
 )
 
 func testNative(dir string, cfg *aiiospkg.AuthorConfig, rep *report, h *harness, timeout time.Duration, modelsDir, runtimeRoot string) int {
+	if cfg.Engine != nil {
+		cfg = cfg.EngineConfig()
+	}
 	variant := nativeVariant(cfg)
 	if variant == nil {
 		platform, arch := hostPlatformArch()
@@ -34,7 +37,7 @@ func testNative(dir string, cfg *aiiospkg.AuthorConfig, rep *report, h *harness,
 	return finish(rep, h)
 }
 
-func runNative(dir string, cfg *aiiospkg.AuthorConfig, rep *report, h *harness, variant *aiiospkg.AuthorVariant, timeout time.Duration, modelsDir, runtimeRoot string) {
+func nativeEnv(cfg *aiiospkg.AuthorConfig, modelsDir, runtimeRoot string) []string {
 	env := []string{"SEV_PLUGIN_SOCKET=stdio:", "SEV_PLUGIN_ID=" + cfg.ID}
 	if modelsDir != "" {
 		env = append(env, "AII_MODELS_DIR="+modelsDir)
@@ -42,6 +45,11 @@ func runNative(dir string, cfg *aiiospkg.AuthorConfig, rep *report, h *harness, 
 	if runtimeRoot != "" {
 		env = append(env, "AII_RUNTIME_ROOT="+runtimeRoot)
 	}
+	return env
+}
+
+func runNative(dir string, cfg *aiiospkg.AuthorConfig, rep *report, h *harness, variant *aiiospkg.AuthorVariant, timeout time.Duration, modelsDir, runtimeRoot string) {
+	env := nativeEnv(cfg, modelsDir, runtimeRoot)
 	carrier := filepath.Join(dir, filepath.FromSlash(variant.Artifact))
 	awaited := cfg.PluginFamily == "voice_interface" || variant.Accelerator != nil
 

@@ -1,0 +1,11 @@
+{
+  "name": "An authorized local write stores a record",
+  "operation": "remember",
+  "arguments": {
+    "text": "fixture sentinel"
+  },
+  "expect": {
+    "status": "succeeded",
+    "result_contains": "\"outcome\":\"created\""
+  }
+}

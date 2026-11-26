@@ -196,3 +196,67 @@ func TestHarnessMemoryCorrectionAndLegacyCompatibility(t *testing.T) {
 		t.Fatal("missing memory grant was not enforced")
 	}
 }
+
+func TestHarnessMemoryPackagePermissions(t *testing.T) {
+	const capability = "ring4.memory"
+	const outside = "CAPABILITY_NOT_IN_STATIC_ENVELOPE"
+	for _, tc := range []struct {
+		name, op, effect           string
+		surface, declared, granted bool
+		reason                     string
+	}{
+		{"write", "remember", "write.local", true, true, true, ""},
+		{"read", "recall", "read.internal", true, true, true, ""},
+		{"write_from_read", "remember", "read.internal", true, true, true, "POLICY_DENY"},
+		{"withheld_operation_capability", "recall", "read.internal", true, false, true, outside},
+		{"withheld_package_capability", "recall", "read.internal", false, true, true, outside},
+		{"withheld_grant", "recall", "read.internal", true, true, false, "POLICY_DENY"},
+		{"surface_before_grant", "remember", "write.local", false, true, false, outside},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &harness{operatorGrants: true, memGranted: tc.granted, callPolicy: &packageCallPolicy{tier: "T0"}}
+			if tc.surface {
+				h.callPolicy.surface = []string{capability}
+			}
+			scope := &callScope{effect: tc.effect}
+			if tc.declared {
+				scope.capabilities = []string{capability}
+			}
+			h.callScope.Store(scope)
+			first := h.newMemory("fixture sentinel", time.Now())
+			args := json.RawMessage(`{"text":"a separate record"}`)
+			if tc.op == "recall" {
+				args = json.RawMessage(`{"id":"hm_1"}`)
+			}
+			result, refusal := h.answerMemory("memory."+tc.op, args)
+			if tc.reason != "" {
+				var reply struct {
+					Data struct {
+						Reason string `json:"reasonCode"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(refusal, &reply); err != nil || reply.Data.Reason != tc.reason || result != nil {
+					t.Fatalf("expected %s, got result %s and refusal %s", tc.reason, result, refusal)
+				}
+				if len(h.memories) != 1 || first.accesses != 0 {
+					t.Fatalf("denied call changed state: records=%d accesses=%d", len(h.memories), first.accesses)
+				}
+				return
+			}
+			var reply memoryHarnessReply
+			if err := json.Unmarshal(result, &reply); err != nil || refusal != nil || !reply.OK {
+				t.Fatalf("expected success, got result %s and refusal %s", result, refusal)
+			}
+			switch tc.op {
+			case "remember":
+				if len(h.memories) != 2 || h.memories[1].text != "a separate record" {
+					t.Fatalf("permitted write missing: %v", h.memories)
+				}
+			case "recall":
+				if first.accesses != 1 || !strings.Contains(string(result), "fixture sentinel") {
+					t.Fatalf("permitted read missing: accesses=%d result=%s", first.accesses, result)
+				}
+			}
+		})
+	}
+}

@@ -33,12 +33,16 @@ const (
 )
 
 type harness struct {
-	pluginID     string
-	kvGranted    bool
-	voiceGranted bool
-	embedGranted bool
-	memGranted   bool
-	hosts        []hostScope
+	pluginID          string
+	kvGranted         bool
+	operatorGrants    bool
+	simulatePublisher bool
+	callPolicy        *packageCallPolicy
+	callScope         atomic.Pointer[callScope]
+	voiceGranted      bool
+	embedGranted      bool
+	memGranted        bool
+	hosts             []hostScope
 
 	local []localScope
 	kv    map[string]string
@@ -114,7 +118,7 @@ func (s hostScope) matches(host string, port int) bool {
 }
 
 func newHarness(grants []string, decls []aiiospkg.SettingDecl, settings []string) (*harness, error) {
-	h := &harness{kv: map[string]string{}, client: &http.Client{Timeout: harnessHTTPTimeout}, decls: decls, runSettings: map[string]interface{}{}}
+	h := &harness{operatorGrants: len(grants) != 0, kv: map[string]string{}, client: &http.Client{Timeout: harnessHTTPTimeout}, decls: decls, runSettings: map[string]interface{}{}}
 	for _, s := range settings {
 		key, raw, ok := strings.Cut(s, "=")
 		if !ok || key == "" {
@@ -216,6 +220,14 @@ func unperformed(status, reason, detail string, operationResult interface{}) jso
 }
 
 func (h *harness) answer(method string, params json.RawMessage) (json.RawMessage, json.RawMessage) {
+	result, rpcError := h.dispatch(method, params)
+	if h.simulatePublisher {
+		return markSimulation(result), markSimulation(rpcError)
+	}
+	return result, rpcError
+}
+
+func (h *harness) dispatch(method string, params json.RawMessage) (json.RawMessage, json.RawMessage) {
 	if method != "invoke.call" {
 		h.observe("%s -> denied (no such surface in the harness)", method)
 		return nil, deny(fmt.Sprintf("no %s surface in the harness; denied", method), "POLICY_DENY")
@@ -227,6 +239,13 @@ func (h *harness) answer(method string, params json.RawMessage) (json.RawMessage
 	}
 	if err := json.Unmarshal(params, &p); err != nil || p.Operation == "" {
 		return nil, json.RawMessage(`{"code":-32602,"message":"operation (string) required"}`)
+	}
+	if h.simulatePublisher {
+		switch p.Operation {
+		case "embeddings.create", "kv.get", "kv.put", "kv.list", "kv.delete", "settings.get":
+		default:
+			return nil, deny("this local embeddings simulation serves only settings, temporary KV and embeddings", "POLICY_DENY")
+		}
 	}
 	if h.checking.Load() && p.Operation != "settings.get" {
 		h.observe("%s -> refused (a check reads nothing of an identity's and writes nothing)", p.Operation)
@@ -337,7 +356,12 @@ func caseSettingValues(decls []aiiospkg.SettingDecl, raw map[string]json.RawMess
 }
 
 func (h *harness) answerKV(op string, target, arguments json.RawMessage) (json.RawMessage, json.RawMessage) {
-	if !h.kvGranted {
+	if h.callPolicy != nil {
+		if reason, detail := h.callDenial(op, kvCapability, h.kvGranted); reason != "" {
+			h.observe("%s -> denied (%s)", op, detail)
+			return nil, deny(detail, reason)
+		}
+	} else if !h.kvGranted {
 		h.observe("%s -> denied (run with -grant kv)", op)
 		return nil, deny("kv is not granted in this harness run (aiisdk test -grant kv)", "POLICY_DENY")
 	}
@@ -1041,22 +1065,32 @@ func (h *harness) answerHTTPClose(target json.RawMessage) (json.RawMessage, json
 }
 
 func (h *harness) answerEmbeddings(arguments json.RawMessage) (json.RawMessage, json.RawMessage) {
-	if !h.embedGranted {
-		h.observe("embeddings.create -> denied (run with -grant embeddings)")
-		return nil, deny("embeddings are not granted in this harness run (aiisdk test -grant embeddings)", "POLICY_DENY")
+	if reason, detail := h.callDenial("embeddings.create", embeddingsCapability, h.embedGranted); reason != "" {
+		h.observe("embeddings.create -> denied (%s)", detail)
+		return nil, deny(detail, reason)
 	}
 	var a struct {
 		Input []string `json:"input"`
 	}
-	_ = json.Unmarshal(arguments, &a)
-	if len(a.Input) == 0 || len(a.Input) > 16 {
-		return failed("OPERATION_ARGUMENT_INVALID", nil), nil
+	const maxInputs, maxInputBytes = 16, 8 << 10
+	if len(arguments) > 0 {
+		if err := json.Unmarshal(arguments, &a); err != nil {
+			return deniedSaying("OPERATION_ARGUMENT_INVALID", "arguments must be an object"), nil
+		}
+	}
+	if len(a.Input) == 0 {
+		return deniedSaying("OPERATION_ARGUMENT_INVALID", "embeddings.create requires arguments.input, a non-empty list of strings"), nil
+	}
+	if len(a.Input) > maxInputs {
+		return deniedSaying("OPERATION_ARGUMENT_INVALID", fmt.Sprintf("embeddings.create takes at most %d inputs per call, got %d", maxInputs, len(a.Input))), nil
+	}
+	for i, s := range a.Input {
+		if s == "" || len(s) > maxInputBytes {
+			return deniedSaying("OPERATION_ARGUMENT_INVALID", fmt.Sprintf("embeddings.create input[%d] must be 1..%d bytes", i, maxInputBytes)), nil
+		}
 	}
 	vectors := make([][]float32, len(a.Input))
 	for i, s := range a.Input {
-		if len(s) > 8<<10 {
-			return failed("OPERATION_ARGUMENT_INVALID", nil), nil
-		}
 		vectors[i] = harnessEmbed(s)
 	}
 	model := "harness-hashed-words-32"

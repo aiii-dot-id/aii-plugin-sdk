@@ -138,7 +138,7 @@ func init() {
 		Summary:      "Google's Pub/Sub push, verified by the host: something changed in the mailbox; what is new is read from the cursor",
 		Input:        "schemas/notify_in.json",
 		Output:       "schemas/notify_out.json",
-		Effects:      sdk.EffectsReadExternal,
+		Effects:      sdk.EffectsWriteExternal,
 		Capabilities: []string{host, "ring4.kv"},
 	})
 	p.Handle("gmail.notify", notify)
@@ -154,7 +154,7 @@ func init() {
 		Summary:      "Read what is new since the cursor: the net for a notification Google dropped, which the host calls every thirty minutes",
 		Input:        "schemas/sync_in.json",
 		Output:       "schemas/sync_out.json",
-		Effects:      sdk.EffectsReadExternal,
+		Effects:      sdk.EffectsWriteExternal,
 		Capabilities: []string{host, "ring4.kv"},
 	})
 	p.Handle("gmail.sync", syncOp)
@@ -558,7 +558,7 @@ func read(c sdk.Call) (any, error) {
 	head := m.Object("payload")
 	var b parts
 	b.walk(head, 0)
-	text, from := b.text()
+	text, from, _ := b.text()
 	if offset > len(text) {
 		return nil, sdk.Fail(argInvalid, fmt.Sprintf("offset %d is past the end of the message's text, which is %d bytes — %s", offset, len(text), nothingRead))
 	}
@@ -613,18 +613,21 @@ type parts struct {
 	dsn, original sdk.Object
 }
 
-func (b *parts) walk(part sdk.Object, depth int) {
+func (b *parts) walk(part sdk.Object, depth int) bool {
 	if part == nil || depth > 16 {
-		return
+		return false
 	}
-	mt := strings.ToLower(str(part, "mimeType"))
+	mt := strings.ToLower(strings.TrimSpace(str(part, "mimeType")))
+	if mt == "" {
+		return false
+	}
 	if name := str(part, "filename"); name != "" {
 		b.count++
 		if len(b.attachments) < maxAttachments {
 			size, _ := part.Object("body").Int("size")
 			b.attachments = append(b.attachments, map[string]any{"name": clip(name, 200), "mime_type": clip(mt, 100), "size": size})
 		}
-		return
+		return true
 	}
 	switch {
 	case mt == "text/plain" && b.plain == nil:
@@ -636,37 +639,61 @@ func (b *parts) walk(part sdk.Object, depth int) {
 	case (mt == "text/rfc822-headers" || mt == "message/rfc822") && b.original == nil:
 		b.original = part
 	}
-	children, _ := sdk.ObjectArray(part.Raw("parts"))
-	for _, child := range children {
-		b.walk(child, depth+1)
+	if !part.Has("parts") {
+		return !strings.HasPrefix(mt, "multipart/")
 	}
+	children, ok := sdk.ObjectArray(part.Raw("parts"))
+	if !ok || len(children) == 0 && strings.HasPrefix(mt, "multipart/") {
+		return false
+	}
+	complete := true
+	for _, child := range children {
+		if !b.walk(child, depth+1) {
+			complete = false
+		}
+	}
+	return complete
 }
 
-func (b *parts) text() (string, string) {
+func (b *parts) text() (string, string, bool) {
 	switch {
 	case b.plain != nil:
-		t, note := partText(b.plain)
-		return t, "the text/plain part" + note
+		t, note, complete := partText(b.plain)
+		return t, "the text/plain part" + note, complete
 	case b.html != nil:
-		t, note := partText(b.html)
-		return plainFromHTML(t), "the text/html part, as plain text this plugin extracted" + note
+		t, note, complete := partText(b.html)
+		return plainFromHTML(t), "the text/html part, as plain text this plugin extracted" + note, complete
 	}
-	return "", "no text: the message has no text/plain or text/html part"
+	return "", "no text: the message has no text/plain or text/html part", true
 }
 
-func partText(part sdk.Object) (string, string) {
+func partText(part sdk.Object) (string, string, bool) {
 	body := part.Object("body")
-	data, ok := body.String("data")
-	if !ok {
-		if body.Has("attachmentId") {
-			return "", ", which Gmail keeps apart from the message (it gave an attachmentId) and this plugin does not fetch"
-		}
-		return "", ""
+	size, sized := body.Int("size")
+	data, present := body.String("data")
+	if body == nil || body.Has("size") && (!sized || size < 0) || body.Has("data") && !present {
+		return "", ", whose text body is incomplete", false
 	}
-	data = strings.NewReplacer("+", "-", "/", "_").Replace(strings.TrimRight(data, "="))
-	raw, err := base64.RawURLEncoding.DecodeString(data)
+	if data == "" {
+		if str(body, "attachmentId") != "" {
+			return "", ", which Gmail keeps apart from the message (it gave an attachmentId) and this plugin does not fetch", true
+		}
+		if (!present && !sized) || size > 0 {
+			return "", ", whose text bytes are absent", false
+		}
+		return "", "", true
+	}
+	data = strings.NewReplacer("+", "-", "/", "_").Replace(data)
+	encoding := base64.RawURLEncoding
+	if strings.HasSuffix(data, "=") {
+		encoding = base64.URLEncoding
+	}
+	raw, err := encoding.DecodeString(data)
 	if err != nil {
-		return "", ", which Gmail gave in a form this plugin could not decode"
+		return "", ", which Gmail gave in a form this plugin could not decode", false
+	}
+	if sized && int64(len(raw)) != size {
+		return "", ", whose decoded text length differs from its stated size", false
 	}
 	s, note := string(raw), ""
 	if !utf8.ValidString(s) {
@@ -677,7 +704,7 @@ func partText(part sdk.Object) (string, string) {
 		note = fmt.Sprintf(", whose bytes are not all UTF-8 (the part names the charset %s): what this plugin could not read is shown as �", clip(cs, 40))
 		s = strings.ToValidUTF8(s, "�")
 	}
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), note
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), note, true
 }
 
 func plainFromHTML(h string) string {

@@ -326,6 +326,11 @@ func TestTheVoiceSkeletonsChecksPassAsAHostRunsThem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The skeleton is a pair: its checks and its carrier are its engine's,
+	// and `aiisdk test` runs them as the engine (pair_test.go).
+	if cfg.Engine != nil {
+		cfg = cfg.EngineConfig()
+	}
 	variant := nativeVariant(cfg)
 	if variant == nil {
 		t.Skip("the voice skeleton declares no native variant for this machine")
@@ -341,11 +346,12 @@ func TestTheVoiceSkeletonsChecksPassAsAHostRunsThem(t *testing.T) {
 	if b, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build the voice skeleton: %v\n%s", err, b)
 	}
-	install := map[string][]byte{}
-	raw, err := packValidation(src, cfg, install, []byte(`[]`))
+	staged := newInstallRoot()
+	raw, err := packValidation(src, cfg, staged, []byte(`[]`))
 	if err != nil {
 		t.Fatalf("the packer takes the skeleton's checks: %v", err)
 	}
+	install := staged.files
 	install[aiiospkg.ValidationFile] = raw
 	root := filepath.Join(stageDir(dir, cfg), "install-root")
 	for rel, b := range install {

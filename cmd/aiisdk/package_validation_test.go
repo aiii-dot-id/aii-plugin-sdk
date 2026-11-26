@@ -24,7 +24,7 @@ func TestThePackerRefusesAWriteAnUnservedLaneALaneNoHostRunsAndInputsOutsideTheP
 	cfg := &aiiospkg.AuthorConfig{ID: "org.example.checked", Version: "0.1.0",
 		Interface: aiiospkg.AuthorInterface{ID: "org.example.search", Version: 1},
 		Variants:  []aiiospkg.AuthorVariant{{VariantID: "wasm"}}, ValidationFile: "validation.json"}
-	install := map[string][]byte{"inputs.json": []byte(`{"search":{"q":"harbor"}}`)}
+	root := rootWith(t, map[string][]byte{"inputs.json": []byte(`{"search":{"q":"harbor"}}`)})
 	check := func(body string) string {
 		return `{"checks":[{"name":"finds the harbor","sets":["*"],` + body + `,"within_ms":2000}]}`
 	}
@@ -46,7 +46,7 @@ func TestThePackerRefusesAWriteAnUnservedLaneALaneNoHostRunsAndInputsOutsideTheP
 			if err := os.WriteFile(filepath.Join(dir, "validation.json"), []byte(row.file), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			raw, err := packValidation(dir, cfg, install, descriptors)
+			raw, err := packValidation(dir, cfg, root, descriptors)
 			switch {
 			case row.want == "" && (err != nil || string(raw) != row.file):
 				t.Fatalf("a check of a read must be packed as written: %v", err)
@@ -129,8 +129,8 @@ func TestThePackerCarriesASessionChecksRecordingAndRefusesWhatTheHostRefuses(t *
 					t.Fatal(err)
 				}
 			}
-			install := map[string][]byte{}
-			raw, err := packValidation(dir, row.cfg, install, []byte(`[]`))
+			root := newInstallRoot()
+			raw, err := packValidation(dir, row.cfg, root, []byte(`[]`))
 			switch {
 			case row.want == "" && (err != nil || string(raw) != row.file):
 				t.Fatalf("a good session check must be packed as written: %v", err)
@@ -138,7 +138,7 @@ func TestThePackerCarriesASessionChecksRecordingAndRefusesWhatTheHostRefuses(t *
 				t.Fatalf("want a refusal saying %q, got %v", row.want, err)
 			}
 			for rel, b := range row.files {
-				if row.want == "" && !bytes.Equal(install[rel], b) {
+				if row.want == "" && !bytes.Equal(root.files[rel], b) {
 					t.Fatalf("the recording %s must be packed as an install-root member", rel)
 				}
 			}

@@ -48,7 +48,7 @@ func writeCatalogFixture(t *testing.T, cfg *aiiospkg.AuthorConfig, path string) 
 	return body
 }
 
-func TestBuildCatalogEntryPortableWasm(t *testing.T) {
+func TestBuildCatalogEntryDeclaredWasmPair(t *testing.T) {
 	dir := t.TempDir()
 	pkg := filepath.Join(dir, "dist", "com.x.mem-1.0.0.aiiospkg")
 	if err := os.MkdirAll(filepath.Dir(pkg), 0o755); err != nil {
@@ -64,8 +64,8 @@ func TestBuildCatalogEntryPortableWasm(t *testing.T) {
 	if e.ID != "com.x.mem" || e.Version != "1.0.0" || e.Tier != "T2" || e.Summary != "Mem" {
 		t.Fatalf("entry meta wrong: %+v", e)
 	}
-	if len(e.Packages) != 1 || e.Packages[0].Platform != "*" || e.Packages[0].Arch != "*" {
-		t.Fatalf("a WASM plugin publishes one portable package: %+v", e.Packages)
+	if len(e.Packages) != 1 || e.Packages[0].Platform != "linux" || e.Packages[0].Arch != "x86_64" {
+		t.Fatalf("only the declared Linux/x86_64 pair should be offered: %+v", e.Packages)
 	}
 	sum := sha256.Sum256(body)
 	if e.Packages[0].SHA256 != "sha256:"+hex.EncodeToString(sum[:]) || e.Packages[0].Size != int64(len(body)) {
@@ -115,8 +115,8 @@ func TestBuildCatalogEntryRefusesAnIncoherentTier(t *testing.T) {
 	wasm := &aiiospkg.AuthorConfig{ID: "com.x.mem", Version: "1.0.0", Title: "Mem",
 		Variants: []aiiospkg.AuthorVariant{{VariantID: "wasm", Platform: "linux", Arch: "x86_64", ExecutionRuntime: "wasm_component"}}}
 	writeCatalogFixture(t, wasm, pkg)
-	if entry, err := buildCatalogEntry(wasm, "", dir, "https://h/mem.aiiospkg", "T3", ""); err != nil || entry.Tier != "T3" || len(entry.Packages) != 1 || entry.Packages[0].Platform != "*" || entry.Packages[0].Arch != "*" {
-		t.Fatalf("platform-signed WASM must retain its T3 portable catalog row: %+v (%v)", entry, err)
+	if entry, err := buildCatalogEntry(wasm, "", dir, "https://h/mem.aiiospkg", "T3", ""); err != nil || entry.Tier != "T3" || len(entry.Packages) != 1 || entry.Packages[0].Platform != "linux" || entry.Packages[0].Arch != "x86_64" {
+		t.Fatalf("platform-signed WASM must retain T3 and its declared target: %+v (%v)", entry, err)
 	}
 	native := &aiiospkg.AuthorConfig{ID: "com.x.mem", Version: "1.0.0", Title: "Mem",
 		Variants: []aiiospkg.AuthorVariant{{VariantID: "native", Platform: "linux", Arch: "x86_64", ExecutionRuntime: "native_t3_component"}}}
@@ -126,6 +126,35 @@ func TestBuildCatalogEntryRefusesAnIncoherentTier(t *testing.T) {
 	}
 	if _, err := buildCatalogEntry(native, "", dir, "https://h/mem.aiiospkg", "T3", ""); err != nil {
 		t.Fatalf("a native package at T3: %v", err)
+	}
+}
+
+func TestBuildCatalogMixedRuntimeKeepsOrderedDistinctPairs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mixed.aiiospkg")
+	cfg := &aiiospkg.AuthorConfig{ID: "com.x.mixed", Version: "1.0.0", Variants: []aiiospkg.AuthorVariant{
+		{Platform: "macos", Arch: "arm64", ExecutionRuntime: "native_t3_component"},
+		{Platform: "linux", Arch: "x86_64", ExecutionRuntime: "wasm_component"},
+		{Platform: "macos", Arch: "arm64", ExecutionRuntime: "wasm_component"},
+		{Platform: "android", Arch: "arm64", ExecutionRuntime: "wasm_component", Topology: "mobile_app_host"},
+	}}
+	data := writeCatalogFixture(t, cfg, path)
+	const url = "https://fixture.invalid/mixed.aiiospkg"
+	if _, err := buildCatalogEntry(cfg, path, dir, url, "T1", ""); err == nil {
+		t.Fatal("mixed archive admitted below T3")
+	}
+	entry, err := buildCatalogEntry(cfg, path, dir, url, "T3", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"macos/arm64", "linux/x86_64", "android/arm64"}
+	if len(entry.Packages) != len(want) {
+		t.Fatalf("wrong coordinate count: %+v", entry.Packages)
+	}
+	for i, p := range entry.Packages {
+		if p.Platform+"/"+p.Arch != want[i] || p.URL != url || p.SHA256 != aiiospkg.SHA256Prefixed(data) || p.Size != int64(len(data)) {
+			t.Fatalf("row %d: %+v", i, p)
+		}
 	}
 }
 

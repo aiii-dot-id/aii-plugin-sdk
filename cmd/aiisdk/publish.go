@@ -42,9 +42,8 @@ func cmdPublish(args []string) int {
 
 Prints the plugin's catalog entry: its id, version, tier and summary,
 and its package — the URL you host the .aiiospkg at, with its hash and
-size. A WASM plugin publishes one portable package that runs on every
-host; a native plugin publishes one catalog row per platform/architecture,
-all pointing to the same archive carrying its variants. The kit hosts
+size. Each platform/architecture pair declared in the packaged variants gets
+one catalog row. All rows point to the same archive. The kit hosts
 nothing and signs no catalog: paste the entry into
 the platform's catalog, which the platform signs.
 
@@ -110,26 +109,11 @@ func buildCatalogEntry(cfg *aiiospkg.AuthorConfig, pkgPath, dir, url, tier, summ
 	entry := &catalogEntry{ID: manifest.ID, Version: manifest.Version, Tier: tier, Summary: summary,
 		AiiosMinVersion: manifest.AiiosMinVersion, AiiosMaxExclusiveVersion: manifest.AiiosMaxExclusiveVersion}
 
-	portable, native := false, false
-	for _, v := range manifest.Variants {
-		if isWasmRuntime(v.Runtime) {
-			portable = true
-		} else {
-			native = true
-		}
-	}
-
-	if native && tier != "T3" {
-		return nil, fmt.Errorf("a package with a native variant runs only at T3: publish it with -tier T3, or drop the native variant")
-	}
-	if portable {
-		p := base
-		p.Platform, p.Arch = "*", "*"
-		entry.Packages = append(entry.Packages, p)
-		return entry, nil
-	}
 	seen := map[string]bool{}
 	for _, v := range manifest.Variants {
+		if !isWasmRuntime(v.Runtime) && tier != "T3" {
+			return nil, fmt.Errorf("a package with a native variant runs only at T3: publish it with -tier T3, or drop the native variant")
+		}
 		key := v.Platform + "/" + v.Arch
 		if seen[key] {
 			continue

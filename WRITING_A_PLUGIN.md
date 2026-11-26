@@ -157,7 +157,10 @@ JSON Schema files, kept to the closed subset in
 boolean `additionalProperties`, one `items` schema, `enum`, `const`, the
 numeric and length bounds, `pattern` in RE2 syntax; no `$ref`, no
 combinators), `Capabilities`, and `MaxResultBytes`, the bound the host
-holds this operation's result to.
+holds this operation's result to. A `pattern` must also fit the host's
+three budgets: at most 1024 bytes, a counted-repetition expansion of at
+most 256, and at most 1024 compiled instructions. `aiisdk package`
+refuses one that does not, naming the budget, as the host would.
 
 `Input` and `Output` are optional. Omitting one leaves that side without a
 schema check; a positive `MaxResultBytes` adds a result cap, while zero leaves
@@ -534,8 +537,7 @@ and `tests/` cases — and they are the memory slice's acceptance:
   `embeddings.create`) and recalls by cosine similarity. It requests
   `ring4.kv` and `model.embeddings`; the operator grants `kv` and
   `embeddings` in `plugins.grants`, and names an `embeddings_model` on
-  the provider. Under the harness the vectors come from a hashed-words
-  stand-in: enough to prove store-and-recall, nothing about meaning.
+  the provider. The default author run checks the unsigned package’s refusal. Host embeddings require a publisher-proven tier. An explicitly labeled local simulation tests the plugin’s store and recall logic using temporary KV and hashed-word vectors.
 - `examples/memory-keywords` stores each text with its word set and
   recalls by word overlap. It needs `ring4.kv` only, runs at T0 with a
   kv grant, and is the honest floor to compare the first against.
@@ -548,7 +550,9 @@ by its reason, never hidden. Run either:
 
 ```sh
 cd examples/memory-embeddings
-aiisdk build && aiisdk test -grant kv -grant embeddings
+aiisdk build
+aiisdk test -grant kv -grant embeddings
+aiisdk test -grant kv -grant embeddings -simulate-publisher-embeddings -cases tests-simulated
 ```
 
 A third way needs no index of your own. The host keeps memory
@@ -1123,10 +1127,12 @@ only door for native code, and the kit mints none.
 `aiisdk publish -url <where-you-host-the-package>` prints one catalog
 entry for your plugin: its id, version, an intended tier hint (`-tier`),
 a summary (the packaged title or description, or `-summary`), and its
-package. A WASM plugin publishes ONE portable package (`"platform": "*"`)
-that runs on every host; a native plugin publishes one catalog row per
-platform/architecture its variants cover. Every row can point at the SAME
-archive URL, SHA-256 and size. Identity, version and coverage are read from
+package. Each distinct platform and architecture declared in the packaged
+variants gets one row with the same archive URL, SHA-256 and size. The
+default WASM scaffold declares the build host. To offer it on another
+host, declare a variant for that host and rebuild the package. The host
+also checks topology and runtime support when selecting a variant.
+Identity, version and coverage are read from
 the packaged manifest; a disagreeing `plugin.json` is refused, including
 when `-pkg` explicitly selects an older archive. This metadata check is not
 signature verification: `-tier T3` is an intended tier hint, not a signature
@@ -1869,6 +1875,119 @@ The kit's reader, its JSON pointer and its cosine agree with the host's
 on every case of `vectors/validation_checks.json`. A host older than
 the one that reads `validation.json` ignores the file; if your plugin
 must not run without its checks, name that host in `aiios_min_version`.
+
+## 21. An engine and the plugin that names it
+
+A native plugin's code can be a package of its own: an **engine**
+(`"kind": "engine"`), with its own id and version, signed at the
+platform tier (T3). The engine carries every native set and its
+carrier, and every material declaration — `accelerator.json`,
+`runtime.json`, `models.json`, `embeddings.json` and your checks
+(`validation.json`, with the recordings they send). The **plugin**
+keeps what is an identity's: its id, its settings, its capability
+envelope, its webhooks, schedule and subscriptions. Both carry the
+interfaces, as the same descriptor bytes. Each of the plugin's
+variants runs the engine (`"execution_runtime": "engine"`) and names
+it by the digest and size of its signed file:
+
+```json
+"engine": {"id": "com.example.voice-skel.engine", "version": "0.1.0",
+  "url": "https://example.com/plugins/com.example.voice-skel.engine-0.1.0.aiiospkg",
+  "sha256": "sha256:…", "size": 4096}
+```
+
+So the plugin's signature covers exactly one engine: a fix to the
+engine is a new release of the plugin too, and a plugin and its engine
+can never be mixed across releases. The planned minimum host version for
+engine packages is `0.3.0`, declared in `aiios_min_version`; host
+revisions `v0.1.17` through `v0.2.2` and `0.2.3` (`3f9e07719096`) reject
+engine manifests at manifest parsing (closed top-level manifest schema
+without `"engine"`, and `kind` restricted to `"asset"` or `"plugin"`).
+Positive acceptance of engine admission awaits a future admitting host
+revision.
+An engine is never offered in the catalog and never installed: a host
+fetches it for the plugin that names it.
+
+**One tree packs both.** Add an `engine` block to `plugin.json`; every
+member is required:
+
+```json
+"aiios_min_version": "0.3.0",
+"engine": {"id": "com.example.voice-skel.engine", "version": "0.1.0",
+  "url": "https://example.com/plugins/com.example.voice-skel.engine-0.1.0.aiiospkg",
+  "tenants": "one", "max_sessions": 1, "idle_unload_seconds": 0}
+```
+
+- **tenants** is `"one"` (each identity its own process) or `"many"`;
+  **max_sessions** (1..64) is the number of sessions your engine's code
+  serves at once; **idle_unload_seconds** (0..86400) is how long it
+  stays loaded with none, 0 for never. A host reads and shows all
+  three; it does not act on them yet: for now each identity starts its
+  own engine process, serving its own sessions.
+- Every variant is a native set (`native_t3_component`,
+  `platform_reserved`). Its `variant_capabilities` are the plugin's; the
+  engine's are `[]`, and an engine declares no capability envelope.
+- An engine's accelerator profile declares its memory in two parts:
+  `memory_bytes` (and `device_memory_bytes`) for one process, and
+  `session_memory_bytes` (and `session_device_memory_bytes`, beside the
+  device figure, 0 for none) for each session. It declares no
+  `session_limit` — `max_sessions` is the one number. A host reserves
+  one process serving one session: the two summed.
+- A model that is needed only for some values of a setting names a
+  setting the plugin declares (section 15): the engine has none, and
+  the value an identity chose is the plugin's.
+- Your checks are the engine's, run on its process, and read only the
+  engine's members. A check whose `$ref` names a member the plugin
+  keeps, such as `settings.json`, is refused when the engine is packed:
+  write the value into the check.
+
+**Pack the engine first.** The plugin names the signed engine's digest,
+so the order is fixed:
+
+```sh
+./build.sh                  # your carriers, one per platform
+aiisdk package              # packs the engine (unsigned) and stops
+# have dist/<engine id>-<version>.aiiospkg signed at the platform tier,
+# and publish the signed file at the engine block's url
+aiisdk package -engine-file <the signed engine>   # packs the plugin
+# have dist/<plugin id>-<version>.aiiospkg signed at the platform tier
+```
+
+`-engine-file` is refused unless the file carries the platform's
+signature, is the engine `plugin.json` names (kind, id, version), and
+is what this tree builds now — its `package_hash` and `manifest_hash`
+— so a plugin never names an engine other than the one its tree builds.
+Then the pair's rules are checked as a host checks them: one family;
+every interface the plugin declares implemented by the engine at the
+same version, with the same descriptor bytes, and every method of it;
+each declaration in the one package that owns it; every platform the
+plugin names the engine for served by an engine set; a model condition
+naming the plugin's setting.
+
+**Test and verify.** `aiisdk test` on a pair tree packs the engine and
+starts the engine's carrier for this machine as a host starts it, with
+`SEV_PLUGIN_ID` naming the engine, and runs the engine's checks on it;
+host calls are answered as the plugin's. With both packages signed,
+the host's own verifier judges the pair as a host does before it runs
+either:
+
+```sh
+aii plugin verify -platform-key <root> -trust-dir <dir> \
+    -engine <signed engine> -host-version 0.3.0 <signed plugin>
+```
+
+An assembler that calls this kit's library does the same with
+`EngineManifest`, `ReadEngineFile`, `EngineBackedManifest`,
+`SplitPairInstall`, `PairSideOf` and `ValidatePair`;
+`pkg/aiiospkg/testdata/engine_pair.json` holds the kit's pair vectors
+until an admitting host revision owns `internal/pluginhost/testdata/engine_pair.json`.
+`examples/voice-skel` is a pair tree.
+
+**Publish.** `aiisdk publish -tier T3` in a pair tree writes the
+plugin's catalog rows, one per platform and architecture, held to
+`plugin.json` as it is now: each authored native set is compared with
+the engine-backed variant the tree builds for it (`EmittedRuntime`).
+The engine has no row; a host fetches it from the url the plugin names.
 
 ## Where to look next
 

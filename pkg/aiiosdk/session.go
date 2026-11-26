@@ -81,8 +81,6 @@ var ErrLaneEnded = errors.New("aiiosdk: the session lane ended")
 
 var ErrNotSent = errors.New("aiiosdk: hostcall not sent")
 
-var ErrOutcomeUnknown = errors.New("aiiosdk: hostcall outcome unknown")
-
 type outbound struct {
 	frame   []byte
 	seq     uint64

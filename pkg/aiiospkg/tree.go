@@ -151,6 +151,15 @@ func validatePath(path string) error {
 	return nil
 }
 
+func CheckMemberPath(rel string) error {
+	for _, component := range strings.Split(rel, "/") {
+		if err := validateComponent(component); err != nil {
+			return fmt.Errorf("member path %q: %w", rel, err)
+		}
+	}
+	return nil
+}
+
 func validateComponent(component string) error {
 	if len(component) == 0 || len(component) > maxComponentBytes {
 		return fmt.Errorf("component length %d is outside 1..%d", len(component), maxComponentBytes)

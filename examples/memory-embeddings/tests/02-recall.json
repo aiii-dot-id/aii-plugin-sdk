@@ -1,0 +1,11 @@
+{
+  "name": "unsigned recall is refused before embedding",
+  "operation": "memory.recall",
+  "arguments": {
+    "query": "strict fixture"
+  },
+  "expect": {
+    "status": "denied",
+    "reason_code": "capability_policy_denied"
+  }
+}

@@ -13,6 +13,7 @@ const AuthorFileName = "plugin.json"
 
 var (
 	reManifestID  = regexp.MustCompile(`^[a-z0-9]+([._-][a-z0-9]+)*(\.[a-z0-9]+([._-][a-z0-9]+)*)*$`)
+	reCutVersion  = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|m|rc)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?)?$`)
 	reVariantID   = regexp.MustCompile(`^[a-z0-9._-]+$`)
 	reInterfaceID = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
 	reCapability  = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+(:.+)?$`)
@@ -57,6 +58,8 @@ type AuthorConfig struct {
 	EmbeddingsFile string `json:"embeddings_file,omitempty"`
 
 	ValidationFile string `json:"validation_file,omitempty"`
+
+	Engine *AuthorEngine `json:"engine,omitempty"`
 }
 
 type AuthorInterface struct {
@@ -123,6 +126,9 @@ func validVersion(version string) error {
 	if err := validateComponent(version); err != nil {
 		return fmt.Errorf("version %q is not a package path component: %w", version, err)
 	}
+	if !reCutVersion.MatchString(version) {
+		return fmt.Errorf("version %q does not match the cut version grammar (MAJOR.MINOR.PATCH[-(alpha|beta|m|rc).N[.M]], no leading zeros)", version)
+	}
 	return nil
 }
 
@@ -152,6 +158,17 @@ func LoadAuthorConfig(path string) (*AuthorConfig, error) {
 			var bound string
 			if json.Unmarshal(value, &bound) != nil || !ValidHostVersion(bound) {
 				return nil, fmt.Errorf("%s: %s must be three decimal numbers, major.minor.patch; omit the key to declare no bound", path, name)
+			}
+		}
+	}
+	if value, present := written["engine"]; present {
+		var members map[string]json.RawMessage
+		if json.Unmarshal(value, &members) != nil || members == nil {
+			return nil, fmt.Errorf("%s: engine must be an object of %s; omit it for a plugin that is not a pair", path, strings.Join(authorEngineMembers, ", "))
+		}
+		for _, name := range authorEngineMembers {
+			if _, ok := members[name]; !ok {
+				return nil, fmt.Errorf("%s: engine.%s is required (an engine block has no defaults)", path, name)
 			}
 		}
 	}
@@ -222,6 +239,11 @@ func (c *AuthorConfig) Validate() error {
 	}
 	if err := c.validateEmbeddingsSource(); err != nil {
 		return err
+	}
+	if c.Engine != nil {
+		if err := c.validateEngine(); err != nil {
+			return err
+		}
 	}
 	if len(c.Variants) == 0 {
 		return fmt.Errorf("at least one variant is required (T0-T2 releases need a WASM baseline variant)")
@@ -301,7 +323,11 @@ func (c *AuthorConfig) Validate() error {
 		if v.ExecutionRuntime != "native_t3_component" {
 			return fmt.Errorf("variant %s: only a native_t3_component variant declares an accelerator profile", v.VariantID)
 		}
-		if err := ValidateAcceleratorProfile(v.VariantID, v.Accelerator); err != nil {
+		validate := ValidateAcceleratorProfile
+		if c.Engine != nil {
+			validate = ValidateEngineAcceleratorProfile
+		}
+		if err := validate(v.VariantID, v.Accelerator); err != nil {
 			return err
 		}
 		if c.VariantPreference == nil && len(v.Accelerator.RequiredAccelerators) > 0 {

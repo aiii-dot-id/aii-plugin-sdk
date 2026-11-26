@@ -1,12 +1,12 @@
 {
-  "name": "remember stores the first text as m:1",
+  "name": "unsigned remember is refused before embedding",
   "operation": "memory.remember",
-  "unconfirmed_by_design": "it stores a text and its vector in the plugin's own kv, embedding it through the identity's own provider: nothing reaches a third party",
   "arguments": {
-    "text": "the ledger is the only identity truth"
+    "text": "strict fixture"
   },
   "expect": {
-    "status": "succeeded",
-    "result_contains": "\"id\":\"m:1\""
-  }
+    "status": "denied",
+    "reason_code": "capability_policy_denied"
+  },
+  "unconfirmed_by_design": "it stores a text and its vector in the plugin's own kv, embedding it through the identity's own provider: nothing reaches a third party"
 }

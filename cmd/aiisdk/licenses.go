@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 )
 
-func addLicenseFiles(install map[string][]byte, dir string) error {
+func addLicenseFiles(root *installRoot, dir string) error {
 	for _, name := range []string{"LICENSE", "NOTICE", "THIRD_PARTY_LICENSES"} {
 		path := filepath.Join(dir, name)
 		before, err := os.Lstat(path)
@@ -24,7 +24,9 @@ func addLicenseFiles(install map[string][]byte, dir string) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
-		install[name] = raw
+		if err := root.stage(name, roleLicense, raw); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	return nil
 }

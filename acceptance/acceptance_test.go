@@ -159,8 +159,8 @@ func TestAcceptance(t *testing.T) {
 		t.Fatalf("package missing at %s: %v", pkg, err)
 	}
 
-	// ---- 5b. THE CATALOG ENTRY: publish emits a portable entry. ----
-	stage(t, "aiisdk publish -> one portable catalog entry for aiios-plugins.md")
+	// ---- 5b. THE CATALOG ENTRY: publish names the scaffold's declared target. ----
+	stage(t, "aiisdk publish -> the scaffold target in the catalog")
 	pubOut := runIn(t, pluginDir, nil, aiisdk, "publish", "-url", "https://example.invalid/"+pluginID+".aiiospkg", "-tier", "T1")
 	var entry struct {
 		ID       string `json:"id"`
@@ -177,8 +177,18 @@ func TestAcceptance(t *testing.T) {
 	if entry.ID != pluginID || entry.Version != pluginVersion || entry.Tier != "T1" {
 		t.Fatalf("catalog entry identity: %+v", entry)
 	}
-	if len(entry.Packages) != 1 || entry.Packages[0].Platform != "*" || entry.Packages[0].Arch != "*" {
-		t.Fatalf("a WASM plugin publishes one portable package: %+v", entry.Packages)
+	author, err := os.ReadFile(filepath.Join(pluginDir, "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scaffold struct {
+		Variants []struct{ Platform, Arch string }
+	}
+	if err := json.Unmarshal(author, &scaffold); err != nil {
+		t.Fatal(err)
+	}
+	if len(scaffold.Variants) != 1 || len(entry.Packages) != 1 || entry.Packages[0].Platform != scaffold.Variants[0].Platform || entry.Packages[0].Arch != scaffold.Variants[0].Arch {
+		t.Fatalf("catalog coverage differs from the scaffold: %+v / %+v", entry.Packages, scaffold.Variants)
 	}
 	if !strings.HasPrefix(entry.Packages[0].SHA256, "sha256:") || entry.Packages[0].Size == 0 {
 		t.Fatalf("the entry carries the package hash and size: %+v", entry.Packages[0])
@@ -279,27 +289,33 @@ func TestAcceptance(t *testing.T) {
 			}
 		})
 
-		// ---- 8j. THE SPEECH ENGINE SHAPE: the resident-session skeleton built for three desktop platforms, packaged as one native variant each with the seven controls as its declared operations, and refused by the host below T3. ----
+		// ---- 8j. THE SPEECH ENGINE SHAPE: the resident-session skeleton built for three desktop platforms, packaged as an engine with one native set each and the seven controls as its declared operations, and refused at manifest parsing by the sibling 0.2.3 host (which does not admit engine manifests). ----
 		t.Run("voice-skel", func(t *testing.T) {
 			t.Parallel()
-			stage(t, "examples/voice-skel: build for linux/x86_64, macos/arm64, windows/x86_64; aiisdk package; aii plugin verify refuses below T3 (WASM_BASELINE_MISSING)")
+			stage(t, "examples/voice-skel: build for linux/x86_64, macos/arm64, windows/x86_64; aiisdk package packs its engine; sibling 0.2.3 host aii plugin verify refuses engine manifest (MANIFEST_SCHEMA_INVALID)")
 			exDir := filepath.Join(clone, "examples", "voice-skel")
 			for _, target := range [][2]string{{"linux", "amd64"}, {"darwin", "arm64"}, {"windows", "amd64"}} {
 				out := map[[2]string]string{{"linux", "amd64"}: "dist/voice-skel-linux-x86_64", {"darwin", "arm64"}: "dist/voice-skel-macos-arm64", {"windows", "amd64"}: "dist/voice-skel-windows-x86_64.exe"}[target]
 				runIn(t, exDir, []string{"PATH=" + goDir + string(os.PathListSeparator) + os.Getenv("PATH"), "GOTOOLCHAIN=local", "GOFLAGS=-buildvcs=false", "CGO_ENABLED=0", "GOOS=" + target[0], "GOARCH=" + target[1], "GOPROXY=off"}, filepath.Join(goDir, "go"), "build", "-o", out, ".")
 			}
 			runIn(t, exDir, []string{"GOPROXY=off"}, aiisdk, "package")
-			voicePkg := filepath.Join(exDir, "dist", "com.example.voice-skel-0.1.0.aiiospkg")
+			// The sibling 0.2.3 host (internal/packagefmt/manifest.go on
+			// 3f9e07719096) has a closed manifest top level without "engine"
+			// (and restricts kind to "asset" or "plugin"), refusing the engine
+			// package at manifest parsing before trust-tier checks. Positive
+			// acceptance of engine admission belongs to the future host revision
+			// that implements engine packages.
+			voicePkg := filepath.Join(exDir, "dist", "com.example.voice-skel.engine-0.1.0.aiiospkg")
 			vcmd := exec.Command(aii, "plugin", "verify", voicePkg)
 			vcmd.Dir = exDir
 			vbytes, verr := vcmd.CombinedOutput()
 			vout := string(vbytes)
-			if verr == nil || !strings.Contains(vout, "WASM_BASELINE_MISSING") {
-				t.Fatalf("an unsigned native-only voice package is refused below T3 with WASM_BASELINE_MISSING (err=%v):\n%s", verr, vout)
+			if verr == nil || !strings.Contains(vout, "MANIFEST_SCHEMA_INVALID") || !strings.Contains(vout, `unknown top-level field "engine"`) {
+				t.Fatalf("sibling 0.2.3 host must refuse engine package with MANIFEST_SCHEMA_INVALID (unknown top-level field \"engine\") (err=%v):\n%s", verr, vout)
 			}
 			// The descriptor emission named the seven controls — the host reads
 			// them as the session's controls, never as tools.
-			schema, err := os.ReadFile(filepath.Join(exDir, "dist", "pkg", "com.example.voice-skel-0.1.0", "install-root", "interfaces", "speech.session.v1.schema.json"))
+			schema, err := os.ReadFile(filepath.Join(exDir, "dist", "pkg", "com.example.voice-skel.engine-0.1.0", "install-root", "interfaces", "speech.session.v1.schema.json"))
 			if err != nil {
 				t.Fatalf("the package carries the descriptor emission: %v", err)
 			}
@@ -432,7 +448,7 @@ func TestAcceptance(t *testing.T) {
 			grants []string
 			also   []string // cases only this example has
 		}{
-			{"memory-embeddings", []string{"-grant", "kv", "-grant", "embeddings"}, []string{"PASS  case a memory stored under another model is passed over, and counted", "PASS  case and is found again under the model that stored it"}},
+			{"memory-embeddings", []string{"-grant", "kv", "-grant", "embeddings"}, []string{"SIMULATION: the publisher-proven tier is simulated here for embeddings. A real host refuses this package's embeddings until it is publisher-proven.", "PASS  case a memory stored under another model is passed over, and counted", "PASS  case and is found again under the model that stored it"}},
 			{"memory-keywords", []string{"-grant", "kv"}, nil},
 		} {
 			t.Run(ex.dir, func(t *testing.T) {
@@ -441,6 +457,18 @@ func TestAcceptance(t *testing.T) {
 				stage(t, "examples/%s: aiisdk build, then aiisdk test %s", ex.dir, strings.Join(ex.grants, " "))
 				runIn(t, exDir, []string{"TINYGO=" + tg, "GOPROXY=off"}, aiisdk, "build")
 				args := append([]string{"test", "-skip-build"}, ex.grants...)
+				if ex.dir == "memory-embeddings" {
+					strict := runIn(t, exDir, []string{"AII_OS_BIN=" + binDir, "GOPROXY=off"}, aiisdk, args...)
+					for _, want := range []string{"PASS  case unsigned remember is refused before embedding", "PASS  case unsigned recall is refused before embedding", "RESULT: PASS"} {
+						if !strings.Contains(strict, want) {
+							t.Fatalf("strict default missing %q: %s", want, strict)
+						}
+					}
+					if strings.Contains(strict, "SIMULATION:") {
+						t.Fatal("strict default announced simulation")
+					}
+					args = append(args, "-simulate-publisher-embeddings", "-cases", "tests-simulated")
+				}
 				out := runIn(t, exDir, []string{"AII_OS_BIN=" + binDir, "GOPROXY=off"}, aiisdk, args...)
 				for _, want := range []string{"PASS  case remember stores the first text", "PASS  case recall ranks the text about truth first", "PASS  case forget removes m:2", "PASS  case an empty query is refused", "PASS  case recall honors the operator's limit", "RESULT: PASS"} {
 					if !strings.Contains(out, want) {
@@ -501,7 +529,7 @@ func TestAcceptance(t *testing.T) {
 	t.Log("  the compat plugin: compat built from the clone; each of its five operations answered its refusal as its own result, proven by aiisdk test with no grant")
 	t.Log("  events and dynamic tools: logging built from the clone with its subscriptions packaged and its events delivered and read back; mcp-connector publishing a server's tools from a list")
 	t.Log("  the native matrix: native-skel built for linux/x86_64, macos/arm64 and windows/x86_64, packaged as one native variant each, refused by the host below T3 with WASM_BASELINE_MISSING — the platform signature is the only door for native code")
-	t.Log("  the speech engine shape: voice-skel built for the same three platforms, packaged with the seven session controls as its declared operations, refused below T3 the same way")
+	t.Log("  the speech engine shape: voice-skel built for the same three platforms, packed as its engine with the seven session controls as its declared operations, refused by the 0.2.3 host during manifest parsing (MANIFEST_SCHEMA_INVALID: unknown top-level field \"engine\")")
 	t.Log("  the catalog entry: aiisdk publish emitted a portable catalog entry with the package hash and size, ready for aiios-plugins.md")
 	t.Log("  VERIFIED T1 after a devcert-rooted dual-PQ signature + empty revocation snapshot")
 	t.Log("  REVOKED and refused: aiisdk revoke flipped the same verify to TRUST_PAYLOAD_REVOKED")

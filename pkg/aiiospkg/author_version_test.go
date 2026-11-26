@@ -8,12 +8,12 @@ import "testing"
 // ("../../victim" removed a sibling directory before the bundle grammar
 // refused the root).
 func TestAVersionIsOnePathComponent(t *testing.T) {
-	for _, ok := range []string{"0.1.0", "0.1.0-beta.1", "2026.09.16+build.7", "1"} {
+	for _, ok := range []string{"0.1.0", "0.1.0-beta.1", "0.1.0-beta.12.1", "0.2.3-m.4"} {
 		if err := validVersion(ok); err != nil {
 			t.Errorf("%q refused: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"../../victim", "a/b", `a\b`, "1.0.", "", " 1.0", "1.0 ", "con"} {
+	for _, bad := range []string{"../../victim", "a/b", `a\b`, "1.0.", "", " 1.0", "1.0 ", "con", "2026.09.16+build.7", "1"} {
 		if err := validVersion(bad); err == nil {
 			t.Errorf("%q accepted as a version", bad)
 		}

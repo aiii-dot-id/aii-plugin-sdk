@@ -139,10 +139,11 @@ func attachPlatformSignature(unsigned, signature, output, platformKey, trustDir 
 		args = append(args, "-trust-dir", trustDir)
 	}
 	args = append(args, tmp.Name())
-	summary, diagnostics, err := verifyPackageCommand(exec.Command(verifier, args...), m.ID, m.Version, packageHash, manifestHash)
+	verified, diagnostics, err := verifyPackageCommand(exec.Command(verifier, args...), m.ID, m.Version, packageHash, manifestHash)
 	if err != nil {
 		return fmt.Errorf("platform attachment not verified: %w; diagnostics: %s", err, diagnostics)
 	}
+	summary := verified.summary
 	if summary != "VERIFIED T3 "+m.ID+" "+m.Version {
 		return fmt.Errorf("host did not prove T3: %s", summary)
 	}

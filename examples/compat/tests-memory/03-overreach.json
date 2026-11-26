@@ -1,0 +1,9 @@
+{
+  "name": "A memory grant leaves a read-only operation unable to write",
+  "operation": "overreach",
+  "arguments": {},
+  "expect": {
+    "status": "denied",
+    "reason_code": "POLICY_DENY"
+  }
+}

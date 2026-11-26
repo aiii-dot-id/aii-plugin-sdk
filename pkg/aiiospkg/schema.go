@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"regexp/syntax"
 )
 
 type SchemaSubsetError struct {
@@ -28,6 +29,12 @@ var schemaTypeNames = map[string]bool{
 }
 
 const schemaMaxDepth = 32
+
+const (
+	schemaMaxPatternBytes           = 1024
+	schemaMaxPatternRepeatExpansion = 256
+	schemaMaxPatternInsts           = 1024
+)
 
 func CheckSchemaSubset(raw []byte) error {
 	var doc map[string]interface{}
@@ -124,12 +131,74 @@ func checkSchemaNode(doc map[string]interface{}, path string, depth int) error {
 			if !ok {
 				return &SchemaSubsetError{Path: path, Keyword: k, Reason: "must be a string"}
 			}
-			if _, err := regexp.Compile(p); err != nil {
-				return &SchemaSubsetError{Path: path, Keyword: k, Reason: "not RE2 syntax: " + err.Error()}
+			if err := checkSchemaPattern(p, path); err != nil {
+				return err
 			}
 		default:
 			return &SchemaSubsetError{Path: path, Keyword: k, Reason: "outside the closed subset"}
 		}
 	}
 	return nil
+}
+
+func checkSchemaPattern(p, path string) error {
+	refuse := func(reason string) error {
+		return &SchemaSubsetError{Path: path, Keyword: "pattern", Reason: reason}
+	}
+	if len(p) > schemaMaxPatternBytes {
+		return refuse(fmt.Sprintf("pattern length %d exceeds limit of %d bytes", len(p), schemaMaxPatternBytes))
+	}
+	re, err := syntax.Parse(p, syntax.Perl)
+	if err != nil {
+		return refuse("not RE2 syntax: " + err.Error())
+	}
+	if _, ok := schemaRepeatExpansion(re, schemaMaxPatternRepeatExpansion); !ok {
+		return refuse(fmt.Sprintf("pattern repetition expansion exceeds limit of %d", schemaMaxPatternRepeatExpansion))
+	}
+	prog, err := syntax.Compile(re.Simplify())
+	if err != nil {
+		return refuse("not RE2 syntax: " + err.Error())
+	}
+	if n := len(prog.Inst); n > schemaMaxPatternInsts {
+		return refuse(fmt.Sprintf("pattern compiles to %d NFA instructions, exceeding limit of %d", n, schemaMaxPatternInsts))
+	}
+	if _, err := regexp.Compile(p); err != nil {
+		return refuse("not RE2 syntax: " + err.Error())
+	}
+	return nil
+}
+
+func schemaRepeatExpansion(re *syntax.Regexp, limit int) (int, bool) {
+	if re.Op != syntax.OpRepeat {
+		total := 0
+		for _, sub := range re.Sub {
+			cost, ok := schemaRepeatExpansion(sub, limit-total)
+			if !ok {
+				return 0, false
+			}
+			if total += cost; total > limit {
+				return 0, false
+			}
+		}
+		return total, true
+	}
+	count := re.Max
+	if count < 0 {
+		count = re.Min
+	}
+	if count > limit {
+		return 0, false
+	}
+	inner, ok := schemaRepeatExpansion(re.Sub[0], limit)
+	switch {
+	case !ok:
+		return 0, false
+	case count == 0:
+		return 0, true
+	case inner == 0:
+		return count, true
+	case inner > limit/count:
+		return 0, false
+	}
+	return count * inner, true
 }

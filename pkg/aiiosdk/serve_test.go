@@ -3,6 +3,7 @@ package aiiosdk
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"runtime/debug"
@@ -260,5 +261,33 @@ func TestServeUnderThePackagerPrintsTheDescriptorsAndReturns(t *testing.T) {
 	}
 	if nativeTransport.Load() != nil {
 		t.Fatal("the describe door claims no transport")
+	}
+}
+
+func TestNativeHostCallBoundsIncludeEnvelope(t *testing.T) {
+	const envelope = `{"jsonrpc":"2.0","id":1,"method":"invoke.call","params":}`
+	const empty = `{"operation":"kv.get","target":{"key":""}}`
+	for _, size := range []int{MaxControlFrameBytes - 1, MaxControlFrameBytes, MaxControlFrameBytes + 1} {
+		var in, out bytes.Buffer
+		if err := WriteFrame(&in, []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`), MaxControlFrameBytes); err != nil {
+			t.Fatal(err)
+		}
+		tr := stdioTransport{in: &in, out: &out}
+		key := strings.Repeat("k", size-len(envelope)-len(empty))
+		params := []byte(`{"operation":"kv.get","target":{"key":"` + key + `"}}`)
+		reply, err := tr.hostInvokeNative(params)
+		if size > MaxControlFrameBytes {
+			if !errors.Is(err, ErrFrameTooLarge) || out.Len() != 0 {
+				t.Fatalf("size %d wrote %d bytes, err=%v", size, out.Len(), err)
+			}
+			continue
+		}
+		if err != nil || string(reply) != "{}" {
+			t.Fatalf("size %d: reply=%s err=%v", size, reply, err)
+		}
+		frame, err := ReadFrame(&out, MaxControlFrameBytes)
+		if err != nil || len(frame) != size {
+			t.Fatalf("size %d: frame length %d, err=%v", size, len(frame), err)
+		}
 	}
 }

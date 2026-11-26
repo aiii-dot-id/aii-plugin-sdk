@@ -7,6 +7,8 @@ import (
 
 var ErrNotInGuest = errors.New("aiiosdk: host calls exist only inside a wasm guest build")
 
+var ErrOutcomeUnknown = errors.New("aiiosdk: hostcall outcome unknown")
+
 type Denied struct {
 	Code       int
 	Message    string

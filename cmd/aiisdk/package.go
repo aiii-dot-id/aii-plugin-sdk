@@ -40,11 +40,30 @@ plugin (unsigned — trust tier T0):
 
 'aiisdk sign' turns the staged tree into the T1 bundle.
 
+A PAIR. When plugin.json carries an "engine" block, the tree is an
+engine and the plugin that names it, packed in that order (WRITING_A_
+PLUGIN section 21):
+
+  aiisdk package                         packs the engine, unsigned, and
+                                         stops; have it signed at the
+                                         platform tier (T3)
+  aiisdk package -engine-file <signed>   packs the plugin, naming the
+                                         signed engine's digest and size
+
+-engine-file is refused unless the file carries the platform's
+signature, is the engine plugin.json names (kind, id, version), and is
+what this tree builds now (its package_hash and manifest_hash).
+
 Optional LICENSE, NOTICE and THIRD_PARTY_LICENSES files in the plugin root
 are included unchanged in install-root and covered by the package hash.
 They must be regular files; symbolic links and other file types are refused.
+
+Flags:
+
 `)
+		fs.PrintDefaults()
 	}
+	engineFile := fs.String("engine-file", "", "the signed engine file a pair's plugin names (a pair's second step)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -56,6 +75,9 @@ They must be regular files; symbolic links and other file types are refused.
 	if err != nil {
 		return fail("%v", err)
 	}
+	if *engineFile != "" && cfg.Engine == nil {
+		return fail("-engine-file names an engine, and plugin.json declares none: a plugin names an engine only from an \"engine\" block")
+	}
 
 	artifacts, err := variantArtifacts(dir, cfg)
 	if err != nil {
@@ -66,6 +88,10 @@ They must be regular files; symbolic links and other file types are refused.
 	if err != nil {
 		return fail("%v", err)
 	}
+	return packFromDescriptors(dir, cfg, artifacts, descriptors, *engineFile)
+}
+
+func packFromDescriptors(dir string, cfg *aiiospkg.AuthorConfig, artifacts map[string][]byte, descriptors []byte, engineFile string) int {
 	methods, err := aiiospkg.DescriptorIDs(descriptors)
 	if err != nil {
 		return fail("descriptor emission from 'go run .': %v", err)
@@ -76,7 +102,8 @@ They must be regular files; symbolic links and other file types are refused.
 	if perr != nil {
 		return fail("interfaces: %v", perr)
 	}
-	install := map[string][]byte{}
+
+	root := newInstallRoot()
 	for _, iface := range ifaces {
 		subset := descriptors
 		if len(ifaces) > 1 {
@@ -85,10 +112,14 @@ They must be regular files; symbolic links and other file types are refused.
 				return fail("interface %s: %v", iface.ID, err)
 			}
 		}
-		install[aiiospkg.SchemaFileRel(iface)] = subset
+		if err := root.stage(aiiospkg.SchemaFileRel(iface), roleInterface, subset); err != nil {
+			return fail("interface %s: %v", iface.ID, err)
+		}
 	}
 	for _, v := range cfg.Variants {
-		install[aiiospkg.EntrypointRel(v)] = artifacts[v.VariantID]
+		if err := root.stage(aiiospkg.EntrypointRel(v), roleArtifact, artifacts[v.VariantID]); err != nil {
+			return fail("variant %s: %v", v.VariantID, err)
+		}
 	}
 
 	if len(cfg.Settings) > 0 {
@@ -96,7 +127,9 @@ They must be regular files; symbolic links and other file types are refused.
 		if err != nil {
 			return fail("settings: %v", err)
 		}
-		install[aiiospkg.SettingsFile] = settings
+		if err := root.stage(aiiospkg.SettingsFile, roleSettings, settings); err != nil {
+			return fail("settings: %v", err)
+		}
 	}
 
 	if err := aiiospkg.CheckSettingOperations(cfg.Settings, methods); err != nil {
@@ -111,7 +144,9 @@ They must be regular files; symbolic links and other file types are refused.
 		if err != nil {
 			return fail("webhooks: %v", err)
 		}
-		install[aiiospkg.WebhooksFile] = hooks
+		if err := root.stage(aiiospkg.WebhooksFile, roleWebhooks, hooks); err != nil {
+			return fail("webhooks: %v", err)
+		}
 	}
 
 	if len(cfg.Schedule) > 0 {
@@ -122,7 +157,9 @@ They must be regular files; symbolic links and other file types are refused.
 		if err != nil {
 			return fail("schedule: %v", err)
 		}
-		install[aiiospkg.ScheduleFile] = sched
+		if err := root.stage(aiiospkg.ScheduleFile, roleSchedule, sched); err != nil {
+			return fail("schedule: %v", err)
+		}
 	}
 
 	if len(cfg.Subscriptions) > 0 {
@@ -133,20 +170,30 @@ They must be regular files; symbolic links and other file types are refused.
 		if err != nil {
 			return fail("subscriptions: %v", err)
 		}
-		install[aiiospkg.SubscriptionsFile] = subs
+		if err := root.stage(aiiospkg.SubscriptionsFile, roleSubscriptions, subs); err != nil {
+			return fail("subscriptions: %v", err)
+		}
 	}
 
-	if accel, present, err := aiiospkg.AcceleratorJSON(cfg.Variants); err != nil {
+	renderAccelerators := aiiospkg.AcceleratorJSON
+	if cfg.Engine != nil {
+		renderAccelerators = aiiospkg.EngineAcceleratorJSON
+	}
+	if accel, present, err := renderAccelerators(cfg.Variants); err != nil {
 		return fail("accelerator: %v", err)
 	} else if present {
-		install[aiiospkg.AcceleratorFile] = accel
+		if err := root.stage(aiiospkg.AcceleratorFile, roleAccelerator, accel); err != nil {
+			return fail("accelerator: %v", err)
+		}
 	}
 	if len(cfg.Models) > 0 {
 		models, err := aiiospkg.ModelsJSON(cfg.Models)
 		if err != nil {
 			return fail("models: %v", err)
 		}
-		install[aiiospkg.ModelsFile] = models
+		if err := root.stage(aiiospkg.ModelsFile, roleModels, models); err != nil {
+			return fail("models: %v", err)
+		}
 	}
 
 	if cfg.EmbeddingsFile != "" {
@@ -154,7 +201,9 @@ They must be regular files; symbolic links and other file types are refused.
 		if err != nil {
 			return fail("embeddings: %v", err)
 		}
-		install[aiiospkg.EmbeddingsFile] = raw
+		if err := root.stage(aiiospkg.EmbeddingsFile, roleEmbeddings, raw); err != nil {
+			return fail("embeddings: %v", err)
+		}
 	}
 
 	if len(cfg.Runtimes) > 0 {
@@ -171,68 +220,166 @@ They must be regular files; symbolic links and other file types are refused.
 		if err != nil {
 			return fail("runtimes: %v", err)
 		}
-		install[aiiospkg.RuntimesFile] = runtimes
+		if err := root.stage(aiiospkg.RuntimesFile, roleRuntimes, runtimes); err != nil {
+			return fail("runtimes: %v", err)
+		}
 	}
 
-	if err := addSchemaFiles(install, descriptors, dir); err != nil {
+	if err := addSchemaFiles(root, descriptors, dir); err != nil {
 		return fail("%v", err)
 	}
 
 	if cfg.ValidationFile != "" {
-		raw, err := packValidation(dir, cfg, install, descriptors)
+		raw, err := packValidation(dir, cfg, root, descriptors)
 		if err != nil {
 			return fail("validation: %v", err)
 		}
-		install[aiiospkg.ValidationFile] = raw
+		if err := root.stage(aiiospkg.ValidationFile, roleValidation, raw); err != nil {
+			return fail("validation: %v", err)
+		}
 	}
-	if err := addLicenseFiles(install, dir); err != nil {
+	if err := addLicenseFiles(root, dir); err != nil {
 		return fail("%v", err)
 	}
+	if err := root.complete(); err != nil {
+		return fail("%v", err)
+	}
+	install := root.files
 
+	if cfg.Engine != nil {
+		return packPair(dir, cfg, methods, descriptors, install, engineFile)
+	}
 	manifest, err := aiiospkg.BuildManifest(cfg, methods, install)
 	if err != nil {
 		return fail("%v", err)
 	}
+	out, size, err := stagePackage(dir, cfg, manifest, install)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if err := printQuartet(fmt.Sprintf("packaged %s (%d bytes, unsigned T0)", out, size), dir, cfg, manifest, install); err != nil {
+		return fail("%v", err)
+	}
+	fmt.Printf("next: aiisdk devcert (once per machine), then aiisdk sign\n")
+	return 0
+}
 
+func stagePackage(dir string, cfg *aiiospkg.AuthorConfig, manifest []byte, install map[string][]byte) (string, int, error) {
 	tree := aiiospkg.NewTree(cfg.Root())
 	tree.Add("manifest.json", manifest)
 	for rel, content := range install {
 		tree.Add("install-root/"+rel, content)
 	}
 
+	bundle, err := aiiospkg.WriteBundle(tree)
+	if err != nil {
+		return "", 0, err
+	}
 	stage := stageDir(dir, cfg)
 	if err := os.RemoveAll(stage); err != nil {
-		return fail("%v", err)
+		return "", 0, err
 	}
 	for rel, content := range tree.Files {
 		path := filepath.Join(stage, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return fail("%v", err)
+			return "", 0, err
 		}
 		if err := os.WriteFile(path, content, 0o644); err != nil {
-			return fail("%v", err)
+			return "", 0, err
 		}
-	}
-
-	bundle, err := aiiospkg.WriteBundle(tree)
-	if err != nil {
-		return fail("%v", err)
 	}
 	out := bundlePath(dir, cfg)
 	if err := os.WriteFile(out, bundle, 0o644); err != nil {
-		return fail("%v", err)
+		return "", 0, err
 	}
+	return out, len(bundle), nil
+}
 
+func printQuartet(headline, dir string, cfg *aiiospkg.AuthorConfig, manifest []byte, install map[string][]byte) error {
 	manifestHash, err := aiiospkg.ManifestHash(manifest)
 	if err != nil {
-		return fail("%v", err)
+		return err
 	}
-	fmt.Printf("packaged %s (%d bytes, unsigned T0)\n", out, len(bundle))
+	fmt.Println(headline)
 	fmt.Printf("  id            %s\n  version       %s\n", cfg.ID, cfg.Version)
 	fmt.Printf("  package_hash  %s\n", aiiospkg.PackageHash(install))
 	fmt.Printf("  manifest_hash %s\n", manifestHash)
-	fmt.Printf("  staged tree   %s\n", stage)
-	fmt.Printf("next: aiisdk devcert (once per machine), then aiisdk sign\n")
+	fmt.Printf("  staged tree   %s\n", stageDir(dir, cfg))
+	return nil
+}
+
+func packPair(dir string, cfg *aiiospkg.AuthorConfig, methods []string, descriptors []byte, install map[string][]byte, engineFile string) int {
+	engineFiles, pluginFiles, err := aiiospkg.SplitPairInstall(install, descriptors)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if err := holdEngineValidation(cfg, engineFiles, descriptors); err != nil {
+		return fail("engine: %v", err)
+	}
+	ecfg := cfg.EngineConfig()
+	engineManifest, err := aiiospkg.EngineManifest(cfg, methods, engineFiles)
+	if err != nil {
+		return fail("engine: %v", err)
+	}
+	if engineFile == "" {
+		out, size, err := stagePackage(dir, ecfg, engineManifest, engineFiles)
+		if err != nil {
+			return fail("%v", err)
+		}
+		if err := printQuartet(fmt.Sprintf("packaged the engine %s (%d bytes, unsigned)", out, size), dir, ecfg, engineManifest, engineFiles); err != nil {
+			return fail("%v", err)
+		}
+		fmt.Printf("next: have the engine signed at the platform tier (T3), and publish the signed file at %s\n", cfg.Engine.URL)
+		fmt.Printf("then: aiisdk package -engine-file <the signed engine> packs %s, naming that file's digest and size\n", cfg.ID)
+		return 0
+	}
+	ef, err := aiiospkg.ReadEngineFile(engineFile)
+	if err != nil {
+		return fail("-engine-file: %v", err)
+	}
+	switch {
+	case ef.Kind != "engine":
+		return fail("-engine-file %s is a %q package, not an engine", engineFile, ef.Kind)
+	case ef.ID != cfg.Engine.ID || ef.Version != cfg.Engine.Version:
+		return fail("-engine-file %s is %s %s; plugin.json's engine is %s %s", engineFile, ef.ID, ef.Version, cfg.Engine.ID, cfg.Engine.Version)
+	case !ef.PlatformSigned():
+		return fail("-engine-file %s carries no platform signature (signatures/platform.sig): an engine runs native code, which is T3 only — have the file 'aiisdk package' wrote signed at the platform tier, and name the signed file", engineFile)
+	case ef.InstallHash != ef.PackageHash:
+		return fail("-engine-file %s: its install-root hashes to %s and its manifest declares %s; the file is damaged", engineFile, ef.InstallHash, ef.PackageHash)
+	}
+	built, err := aiiospkg.ManifestHash(engineManifest)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if want := aiiospkg.PackageHash(engineFiles); ef.PackageHash != want || ef.ManifestHash != built {
+		return fail("-engine-file %s was not built from this tree as it is now (its package_hash %s and manifest_hash %s; this tree's engine is %s and %s): pack the engine again and have it signed, or name the file this tree built", engineFile, ef.PackageHash, ef.ManifestHash, want, built)
+	}
+	ref := ef.Ref(cfg.Engine.URL)
+	pluginManifest, err := aiiospkg.EngineBackedManifest(cfg, methods, pluginFiles, ref)
+	if err != nil {
+		return fail("%v", err)
+	}
+
+	engineSide, err := aiiospkg.PairSideOf(engineManifest, engineFiles)
+	if err != nil {
+		return fail("engine: %v", err)
+	}
+	pluginSide, err := aiiospkg.PairSideOf(pluginManifest, pluginFiles)
+	if err != nil {
+		return fail("plugin: %v", err)
+	}
+	if err := aiiospkg.ValidatePair(engineSide, pluginSide); err != nil {
+		return fail("the pair: %v", err)
+	}
+	out, size, err := stagePackage(dir, cfg, pluginManifest, pluginFiles)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if err := printQuartet(fmt.Sprintf("packaged the plugin %s (%d bytes, unsigned)", out, size), dir, cfg, pluginManifest, pluginFiles); err != nil {
+		return fail("%v", err)
+	}
+	fmt.Printf("  engine        %s %s %s (%d bytes) at %s\n", ref.ID, ref.Version, ref.SHA256, ref.Size, ref.URL)
+	fmt.Printf("next: have the plugin signed at the platform tier (T3); a host fetches the engine from %s\n", ref.URL)
 	return 0
 }
 
@@ -323,7 +470,9 @@ func scrubbedEnv() []string {
 	return append(env, "GOFLAGS=-buildvcs=false", "GOPROXY=off", "GOTOOLCHAIN=local")
 }
 
-func addSchemaFiles(install map[string][]byte, descriptors []byte, srcDir string) error {
+var checkSchemaSubset = aiiospkg.CheckSchemaSubset
+
+func addSchemaFiles(root *installRoot, descriptors []byte, srcDir string) error {
 	var list []struct {
 		Input  string `json:"input"`
 		Output string `json:"output"`
@@ -336,23 +485,28 @@ func addSchemaFiles(install map[string][]byte, descriptors []byte, srcDir string
 			if ref == "" {
 				continue
 			}
+			if h, held := root.heldAt(ref); held {
 
-			if _, exists := install[ref]; exists {
-				continue
+				if h.role == roleSchema && h.name == ref {
+					continue
+				}
+				return fmt.Errorf("descriptor references schema %q, a path the package already stages as %s, the %s; give the schema a file of its own", ref, h.name, h.role)
 			}
-			path, rerr := resolveContained(srcDir, ref, "schema")
+			file, rerr := resolveContained(srcDir, ref, "schema")
 			if rerr != nil {
 				return fmt.Errorf("descriptor references %w", rerr)
 			}
-			data, err := os.ReadFile(path)
+			data, err := os.ReadFile(file)
 			if err != nil {
-				return fmt.Errorf("descriptor references schema %q but the file is not found at %s: %w", ref, path, err)
+				return fmt.Errorf("descriptor references schema %q but the file is not found at %s: %w", ref, file, err)
 			}
 
-			if err := aiiospkg.CheckSchemaSubset(data); err != nil {
+			if err := checkSchemaSubset(data); err != nil {
 				return fmt.Errorf("descriptor references schema %q, which is outside the closed subset the host compiles: %w", ref, err)
 			}
-			install[ref] = data
+			if err := root.stage(ref, roleSchema, data); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -495,14 +649,14 @@ func packEmbeddings(dir string, cfg *aiiospkg.AuthorConfig, methods []string, de
 	return raw, nil
 }
 
-func packValidation(dir string, cfg *aiiospkg.AuthorConfig, install map[string][]byte, descriptors []byte) ([]byte, error) {
+func packValidation(dir string, cfg *aiiospkg.AuthorConfig, root *installRoot, descriptors []byte) ([]byte, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, cfg.ValidationFile))
 	if err != nil {
 		return nil, err
 	}
 
 	staged, err := aiiospkg.ParseValidation(raw, func(rel string) ([]byte, bool, error) {
-		if b, ok := install[rel]; ok {
+		if b, ok := root.files[rel]; ok {
 			return b, true, nil
 		}
 		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
@@ -521,17 +675,24 @@ func packValidation(dir string, cfg *aiiospkg.AuthorConfig, install map[string][
 		if c.Unresolved != "" {
 			return nil, fmt.Errorf("%s: check %q can never pass: %s", aiiospkg.ValidationFile, c.Name, c.Unresolved)
 		}
-		if _, packed := install[c.Audio]; !packed {
-			install[c.Audio] = c.WAV
+		if err := root.stage(c.Audio, roleRecording, c.WAV); err != nil {
+			return nil, fmt.Errorf("%s: check %q: %w", aiiospkg.ValidationFile, c.Name, err)
 		}
 	}
 
+	if err := holdValidation(cfg, raw, root.files, descriptors); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func holdValidation(cfg *aiiospkg.AuthorConfig, raw []byte, members map[string][]byte, descriptors []byte) error {
 	v, err := aiiospkg.ParseValidation(raw, func(rel string) ([]byte, bool, error) {
-		b, ok := install[rel]
+		b, ok := members[rel]
 		return b, ok, nil
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	p := aiiospkg.PackageChecks{Operations: map[string]aiiospkg.OperationContract{},
 		SpeechEngine: cfg.PluginFamily == "voice_interface", Native: map[string]bool{}}
@@ -541,9 +702,9 @@ func packValidation(dir string, cfg *aiiospkg.AuthorConfig, install map[string][
 			p.Native[variant.VariantID] = true
 		}
 	}
-	if b, ok := install[aiiospkg.EmbeddingsFile]; ok {
+	if b, ok := members[aiiospkg.EmbeddingsFile]; ok {
 		if p.Source, err = aiiospkg.ParseEmbeddings(b); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	var ops []struct {
@@ -552,7 +713,7 @@ func packValidation(dir string, cfg *aiiospkg.AuthorConfig, install map[string][
 		OperatorConfirms bool   `json:"operator_confirms"`
 	}
 	if err := json.Unmarshal(descriptors, &ops); err != nil {
-		return nil, fmt.Errorf("the descriptor emission is not a list: %v", err)
+		return fmt.Errorf("the descriptor emission is not a list: %v", err)
 	}
 	session := map[string]bool{}
 	ifaces := cfg.InterfaceList()
@@ -570,8 +731,13 @@ func packValidation(dir string, cfg *aiiospkg.AuthorConfig, install map[string][
 			p.Operations[op.ID] = aiiospkg.OperationContract{Effects: op.Effects, OperatorConfirms: op.OperatorConfirms}
 		}
 	}
-	if err := aiiospkg.ValidatePackageChecks(v, p); err != nil {
-		return nil, err
+	return aiiospkg.ValidatePackageChecks(v, p)
+}
+
+func holdEngineValidation(cfg *aiiospkg.AuthorConfig, engineFiles map[string][]byte, descriptors []byte) error {
+	raw, ok := engineFiles[aiiospkg.ValidationFile]
+	if !ok {
+		return nil
 	}
-	return raw, nil
+	return holdValidation(cfg, raw, engineFiles, descriptors)
 }

@@ -9,17 +9,25 @@ import (
 )
 
 func PackageHash(files map[string][]byte) string {
-	paths := make([]string, 0, len(files))
-	for p := range files {
+	digests := make(map[string]string, len(files))
+	for p, b := range files {
+		sum := sha256.Sum256(b)
+		digests[p] = hex.EncodeToString(sum[:])
+	}
+	return packageHashOfDigests(digests)
+}
+
+func packageHashOfDigests(digests map[string]string) string {
+	paths := make([]string, 0, len(digests))
+	for p := range digests {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 	agg := sha256.New()
 	for _, p := range paths {
-		sum := sha256.Sum256(files[p])
 		agg.Write([]byte(p))
 		agg.Write([]byte{0})
-		agg.Write([]byte(hex.EncodeToString(sum[:])))
+		agg.Write([]byte(digests[p]))
 		agg.Write([]byte{'\n'})
 	}
 	return "sha256:" + hex.EncodeToString(agg.Sum(nil))

@@ -88,6 +88,9 @@ or put aii on PATH. For a non-shipped root, also name -platform-key and
 		return fail("%v", err)
 	}
 	cfg, err := loadConfigHere(dir)
+	if err == nil && cfg.Engine != nil && *stageFlag == "" {
+		return fail("plugin.json declares an engine: an engine and the plugin naming it run native code, which is T3 only, so both are signed at the platform tier, not with the dev publisher key")
+	}
 	if err != nil {
 		return fail("%v", err)
 	}

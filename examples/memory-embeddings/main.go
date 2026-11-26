@@ -224,6 +224,9 @@ func cosine(a, b []float32) float64 {
 
 func denial(err error) (any, error) {
 	if d, ok := sdk.AsDenied(err); ok {
+		if d.ReasonCode == "capability_policy_denied" {
+			return nil, sdk.Deny(d.ReasonCode, "embeddings require a publisher-proven package")
+		}
 		return nil, sdk.Deny(d.ReasonCode, "the host denied "+d.Message+" — grant kv and embeddings in plugins.grants to enable this memory")
 	}
 	return nil, err

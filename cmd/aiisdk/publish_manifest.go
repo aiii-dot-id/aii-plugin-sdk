@@ -135,7 +135,7 @@ func (m *catalogManifest) matchesAuthor(cfg *aiiospkg.AuthorConfig) error {
 	authored := make([]string, 0, len(cfg.Variants))
 	byID := map[string]catalogVariant{}
 	for _, v := range cfg.Variants {
-		cv := catalogVariant{v.VariantID, v.Platform, v.Arch, v.ExecutionRuntime}
+		cv := catalogVariant{v.VariantID, v.Platform, v.Arch, cfg.EmittedRuntime(v)}
 		want[cv] = true
 		byID[cv.ID] = cv
 		authored = append(authored, cv.String())

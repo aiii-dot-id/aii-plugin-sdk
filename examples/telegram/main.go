@@ -69,7 +69,7 @@ func init() {
 		Summary:      "Wait for messages: a long poll of getUpdates within the budget",
 		Input:        "schemas/receive_in.json",
 		Output:       "schemas/receive_out.json",
-		Effects:      sdk.EffectsReadExternal,
+		Effects:      sdk.EffectsWriteExternal,
 		Capabilities: []string{host, "ring4.kv"},
 	})
 	p.Handle("receive", receive)
@@ -226,7 +226,9 @@ func receive(c sdk.Call) (any, error) {
 		return nil, err
 	}
 	settle(c.Args())
-	commitOffset()
+	if err := commitOffset(); err != nil {
+		return nil, err
+	}
 	url := fmt.Sprintf("%sgetUpdates?timeout=%d&limit=%d&offset=%d&allowed_updates=%%5B%%22message%%22%%5D", api, pollSeconds, pollLimit, offset)
 	res, err := sdk.HTTP.Get(url, &sdk.HTTPOptions{AuthProfile: handle, TimeoutMS: pollTimeout})
 	if err != nil && res.Status == 0 {
@@ -293,19 +295,41 @@ func settle(args sdk.Object) {
 	pending = nil
 }
 
-func commitOffset() {
+func commitOffset() error {
 	if !loaded {
-		loaded = true
-		if v, ok, err := sdk.KV.Get(offsetKey); err == nil && ok {
-			if n, perr := strconv.ParseInt(v, 10, 64); perr == nil {
-				offset, saved = n, n
+		value, found, err := sdk.KV.Get(offsetKey)
+		if err != nil {
+			if d, ok := sdk.AsDenied(err); ok && d.ReasonCode == "POLICY_DENY" {
+				return nil
+			}
+			return fmt.Errorf("read Telegram cursor: %w", err)
+		}
+		if found {
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid stored Telegram cursor")
+			}
+			saved = n
+			if n > offset {
+				offset = n
 			}
 		}
+		loaded = true
 	}
-	if offset != saved {
-		saved = offset
-		_, _ = sdk.KV.Put(offsetKey, strconv.FormatInt(offset, 10))
+	if saved == offset {
+		return nil
 	}
+	result, err := sdk.KV.Put(offsetKey, strconv.FormatInt(offset, 10))
+	if err != nil {
+
+		loaded = false
+		return fmt.Errorf("save Telegram cursor: %w", err)
+	}
+	if !result.Stored || result.Key != offsetKey {
+		return fmt.Errorf("host did not confirm storing the Telegram cursor")
+	}
+	saved = offset
+	return nil
 }
 
 func kind(msg sdk.Object) string {

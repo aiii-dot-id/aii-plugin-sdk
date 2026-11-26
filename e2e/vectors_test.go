@@ -26,6 +26,7 @@ var sharedVectors = map[string]string{
 	"settings_decl.json":     "internal/pluginhost/testdata/settings_decl.json",
 	"validation_checks.json": "internal/pluginhost/testdata/validation_checks.json",
 	"variant_selection.json": "internal/pluginhost/testdata/variant_selection.json",
+	"version_order.json":     "internal/version/testdata/version_order.json",
 }
 
 // sharedVectorNames is sharedVectors' keys in order, so a report reads the

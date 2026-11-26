@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net/url"
+	"strconv"
+	"strings"
 
 	sdk "github.com/aiii-dot-id/aii-plugin-sdk/pkg/aiiosdk"
 )
@@ -86,22 +89,87 @@ func send(c sdk.Call) (any, error) {
 	res, err := sdk.HTTP.Post(fmt.Sprintf("https://api.twilio.com/2010-04-01/Accounts/%s/Messages.json", sid), &sdk.HTTPOptions{
 		Body: form.Encode(), ContentType: "application/x-www-form-urlencoded", AuthProfile: token,
 	})
-	if err != nil {
-		if sdk.EffectUnknown(err) {
-			_ = window.Record(c, v)
-			return nil, sdk.Fail("NET_EFFECT_UNKNOWN", "the send was written and the response was lost — the message may have gone; do not resend blindly")
-		}
-		if d, ok := sdk.AsDenied(err); ok {
-			return nil, sdk.Deny(d.ReasonCode, "the host denied "+d.Message+" — grant "+host+" and the auth_token handle in plugins.grants")
-		}
-		return nil, err
+	msgSid, outcome := creationResult(res, err)
+	if outcome != nil && !window.Counts(outcome) {
+		return nil, outcome
 	}
-	msgSid, _ := sdk.Object(res.Body).String("sid")
+	warning := ""
+	if err := window.Record(c, v); err != nil {
+
+		warning = "the send window could not be updated"
+	}
+	if outcome != nil {
+		if warning != "" {
+			outcome.Reason += "; " + warning
+		}
+		return nil, outcome
+	}
 	effect := res.Effect
-	if rerr := window.Record(c, v); rerr != nil {
-		effect += "; the send window could not be updated (" + rerr.Error() + ")"
+	if warning != "" {
+		effect = strings.TrimSpace(effect + " " + warning)
 	}
 	return map[string]any{"receipt": msgSid, "http_status": res.Status, "effect": effect}, nil
+}
+
+func creationResult(res sdk.HTTPResult, err error) (string, *sdk.OperationError) {
+	if d, ok := sdk.AsDenied(err); ok {
+		return "", sdk.Deny(d.ReasonCode, "the host denied "+d.Message+" — grant "+host+" and the auth_token handle in plugins.grants")
+	}
+	if sdk.EffectUnknown(err) || res.Effect == "unknown" {
+		return "", sdk.Fail("NET_EFFECT_UNKNOWN", "the send was written and its outcome is unknown — check before sending again")
+	}
+	if err != nil && res.Status == 0 && res.Effect == "not-performed" {
+		if e, ok := sdk.AsOperationError(err); ok && e.ReasonCode != "NET_REMOTE_OUTCOME_FAILED" {
+			return "", e
+		}
+		return "", sdk.Fail("NET_REMOTE_FAILED", "Twilio was not reached — the message was not sent")
+	}
+
+	answer := sdk.Object(res.Body)
+	sid, _ := answer.String("sid")
+	if err == nil && res.Status == 201 && validMessageSID(sid) && !answer.Has("code") && res.Effect != "not-performed" {
+		return sid, nil
+	}
+	remote, typed := sdk.AsOperationError(err)
+	if err == nil || (typed && remote.ReasonCode == "NET_REMOTE_OUTCOME_FAILED") {
+		if rejection := twilioRejection(res, answer); rejection != "" {
+			return "", sdk.Fail("NET_REMOTE_FAILED", rejection)
+		}
+	}
+	return "", sdk.Fail("NET_EFFECT_UNKNOWN", fmt.Sprintf("no conclusive Twilio message creation or rejection (HTTP status %d) — check before sending again", res.Status))
+}
+
+func validMessageSID(sid string) bool {
+	if len(sid) != 34 || (sid[:2] != "SM" && sid[:2] != "MM") {
+		return false
+	}
+	var id [16]byte
+	_, err := hex.Decode(id[:], []byte(sid[2:]))
+	return err == nil
+}
+
+func twilioRejection(res sdk.HTTPResult, answer sdk.Object) string {
+
+	switch res.Status {
+	case 400, 401, 403, 404, 422, 429:
+	default:
+		return ""
+	}
+	code, err := strconv.Atoi(string(answer.Raw("code")))
+	message, _ := answer.String("message")
+	if err != nil || code < 10000 || code > 99999 || strings.TrimSpace(message) == "" || answer.Has("sid") {
+		return ""
+	}
+	status := string(answer.Raw("status"))
+
+	if status != strconv.Itoa(res.Status) && !(status == "" && res.Status == 400 && code == 21211) {
+		return ""
+	}
+	reason := fmt.Sprintf("Twilio rejected message creation (HTTP %d, code %d)", res.Status, code)
+	if res.RetryAfterS != nil {
+		reason += fmt.Sprintf("; retry-after %d seconds", *res.RetryAfterS)
+	}
+	return reason
 }
 
 func inbound(c sdk.Call) (any, error) {

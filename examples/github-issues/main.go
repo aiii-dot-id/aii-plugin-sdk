@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 
 	sdk "github.com/aiii-dot-id/aii-plugin-sdk/pkg/aiiosdk"
 )
@@ -104,13 +106,18 @@ func create(c sdk.Call) (any, error) {
 	res, err := sdk.HTTP.Post(fmt.Sprintf("%s/repos/%s/issues", api, repo), opts)
 	if err != nil {
 		if sdk.EffectUnknown(err) {
-			return nil, sdk.Fail("NET_EFFECT_UNKNOWN", "the request was sent and the response was lost — the issue may exist; list before retrying")
+			return nil, sdk.Fail("NET_EFFECT_UNKNOWN", "the issue may exist, but the reply did not confirm creation; list before retrying")
 		}
 		return failure(err, res)
 	}
 	out := sdk.Object(res.Body)
-	number, _ := out.Int("number")
-	url, _ := out.String("html_url")
+	number, numberErr := strconv.ParseInt(string(out.Raw("number")), 10, 64)
+	url, hasURL := out.String("html_url")
+	wantURL := fmt.Sprintf("https://github.com/%s/issues/%d", repo, number)
+	if res.Status != 201 || res.Effect == "not-performed" || res.Effect == "unknown" ||
+		numberErr != nil || number < 1 || !hasURL || !strings.EqualFold(url, wantURL) {
+		return nil, sdk.Fail("NET_EFFECT_UNKNOWN", "GitHub did not confirm an issue number and URL for this repository; list before retrying")
+	}
 	return map[string]any{"number": number, "html_url": url, "effect": res.Effect}, nil
 }
 

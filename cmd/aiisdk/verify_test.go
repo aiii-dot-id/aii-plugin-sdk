@@ -56,8 +56,8 @@ func TestVerifierCommandSeparatesDiagnosticsAndRequiresSuccessfulExit(t *testing
 			cmd.Env = append(os.Environ(), "AIISDK_VERIFIER_FIXTURE="+mode)
 			summary, diagnostics, err := verifyPackageCommand(cmd, "id.example.plugin", "1.2.3", "sha256:package", "sha256:manifest")
 			if mode == "diagnostics_first" {
-				if err != nil || summary != "VERIFIED T0 id.example.plugin 1.2.3" {
-					t.Fatalf("valid verification refused: %q %v", summary, err)
+				if err != nil || summary.summary != "VERIFIED T0 id.example.plugin 1.2.3" {
+					t.Fatalf("valid verification refused: %s %v", summary.summary, err)
 				}
 			} else if err == nil {
 				t.Fatalf("accepted %s", mode)

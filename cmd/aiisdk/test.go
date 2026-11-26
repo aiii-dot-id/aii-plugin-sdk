@@ -49,14 +49,16 @@ type testCase struct {
 }
 
 type checkEntry struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	Class  string `json:"class"`
-	Detail string `json:"detail,omitempty"`
-	Next   string `json:"next,omitempty"`
+	Simulation string `json:"simulation,omitempty"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Class      string `json:"class"`
+	Detail     string `json:"detail,omitempty"`
+	Next       string `json:"next,omitempty"`
 }
 
 type report struct {
+	simulation       string
 	entries          []checkEntry
 	fails            int
 	checks           int
@@ -72,7 +74,7 @@ type report struct {
 }
 
 func (r *report) add(name, status, class, detail, next string) {
-	r.entries = append(r.entries, checkEntry{Name: name, Status: status, Class: class, Detail: detail, Next: next})
+	r.entries = append(r.entries, checkEntry{Simulation: r.simulation, Name: name, Status: status, Class: class, Detail: detail, Next: next})
 }
 
 func (r *report) pass(what, detail string) { r.checks++; r.add(what, "pass", "local", detail, "") }
@@ -97,13 +99,14 @@ func (r *report) incompleteLocal(what, detail, next string) {
 }
 
 type qualEnvelope struct {
-	Tool    string       `json:"tool"`
-	Command string       `json:"command"`
-	Schema  string       `json:"schema"`
-	ID      string       `json:"id"`
-	Version string       `json:"version"`
-	Result  string       `json:"result"`
-	Checks  []checkEntry `json:"checks"`
+	Simulation string       `json:"simulation,omitempty"`
+	Tool       string       `json:"tool"`
+	Command    string       `json:"command"`
+	Schema     string       `json:"schema"`
+	ID         string       `json:"id"`
+	Version    string       `json:"version"`
+	Result     string       `json:"result"`
+	Checks     []checkEntry `json:"checks"`
 }
 
 func (r *report) result() (string, int) {
@@ -121,7 +124,7 @@ func (r *report) result() (string, int) {
 
 func (r *report) envelope() qualEnvelope {
 	res, _ := r.result()
-	return qualEnvelope{Tool: "aiisdk", Command: "test", Schema: "aiisdk.qual.v1", ID: r.id, Version: r.version, Result: res, Checks: r.entries}
+	return qualEnvelope{Simulation: r.simulation, Tool: "aiisdk", Command: "test", Schema: "aiisdk.qual.v1", ID: r.id, Version: r.version, Result: res, Checks: r.entries}
 }
 
 func stagedSigningInputs(dir string, cfg *aiiospkg.AuthorConfig) (packageHash, manifestHash string) {
@@ -168,11 +171,16 @@ func cmdTest(args []string) int {
 	timeout := fs.Duration("timeout", 30*time.Second, "deadline per call and per worker start")
 	skipBuild := fs.Bool("skip-build", false, "use dist/<id>.wasm as it is instead of running aiisdk build")
 	reportFlag := fs.String("report", "", "also write the qualification report as JSON (schema aiisdk.qual.v1) to this path")
+	simulate := fs.Bool("simulate-publisher-embeddings", false, "simulate publisher proof for local WASM embeddings only")
 	native := fs.Bool("native", false, "run this machine's native variant (its carrier, as the host starts it) instead of the wasm module; the default when the plugin declares no wasm variant")
 	modelsDir := fs.String("models-dir", os.Getenv("AII_MODELS_DIR"), "for a native plugin: the directory holding its declared models, handed to it as AII_MODELS_DIR as the host does (default $AII_MODELS_DIR); nothing is fetched")
 	runtimeRoot := fs.String("runtime-root", os.Getenv("AII_RUNTIME_ROOT"), "for a native plugin: its installed runtime tree, handed to it as AII_RUNTIME_ROOT as the host does (default $AII_RUNTIME_ROOT); nothing is fetched")
 	fs.Usage = func() {
-		fmt.Fprint(os.Stderr, `Usage: aiisdk test [-grant <g>]... [-cases dir] [-timeout d] [-skip-build]
+		fmt.Fprint(os.Stderr, `Usage: aiisdk test [-grant <g>]... [-cases dir] [-timeout d] [-skip-build] [-simulate-publisher-embeddings]
+
+-simulate-publisher-embeddings exercises WASM plugin logic with a local
+hashed-word vectorizer and temporary KV. A real host requires publisher proof.
+The tier simulation is opt-in and each simulated check carries a notice.
 
 Proves the plugin in the current directory on this machine:
 
@@ -232,6 +240,9 @@ Case file shape:
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if *simulate {
+		fmt.Println(embeddingsSimulationNotice)
+	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return fail("%v", err)
@@ -242,6 +253,19 @@ Case file shape:
 	}
 	fmt.Printf("aiisdk test: %s %s\n", cfg.ID, cfg.Version)
 	rep := &report{id: cfg.ID, version: cfg.Version, reportPath: *reportFlag}
+	if *simulate {
+		rep.simulation = embeddingsSimulationNotice
+		if *native || !declaresWasm(cfg) {
+			rep.fail("simulation", "the local embeddings simulation requires the WASM worker")
+			return finish(rep, nil)
+		}
+		for _, grant := range grants {
+			if grant != "kv" && grant != "embeddings" {
+				rep.fail("simulation", "the local embeddings simulation accepts only kv and embeddings grants")
+				return finish(rep, nil)
+			}
+		}
+	}
 	if *native || !declaresWasm(cfg) {
 		h, err := newHarness(grants, cfg.Settings, settings)
 		if err != nil {
@@ -282,6 +306,8 @@ Case file shape:
 	}
 	h.pluginID = cfg.ID
 
+	h.simulatePublisher = *simulate
+
 	module := wasmPath(dir, cfg)
 	if *skipBuild {
 		if fi, err := os.Stat(module); err != nil || fi.Size() == 0 {
@@ -317,7 +343,7 @@ Case file shape:
 	rep.verified("artifact", fmt.Sprintf("variant %s: %s (%s, %d bytes) — the bytes the package carries for it, from %s", variant.VariantID, packed.member, packed.hash, packed.size, source))
 	module = packed.path
 
-	verified, diagnostics, verr := verifyPackageCommand(exec.Command(verifier, "plugin", "verify", pkg), cfg.ID, cfg.Version, rep.packageHash, rep.manifestHash)
+	verified, diagnostics, verr := verifyAuthorPackage(verifier, pkg, cfg.ID, cfg.Version, rep.packageHash, rep.manifestHash)
 	if diagnostics != "" {
 		rep.note("verifier-diagnostics", diagnostics)
 	}
@@ -325,13 +351,21 @@ Case file shape:
 		rep.fail("verify", fmt.Sprintf("%s: %v", verifier, verr))
 		return finish(rep, h)
 	}
-	rep.verified("verify", verified+" (aii plugin verify)")
+	rep.verified("verify", verified.summary+" (aii plugin verify)")
+
+	h.callPolicy, verr = readPackageCallPolicy(os.DirFS(stageDir(dir, cfg)), variant.VariantID, rep.manifestHash, verified)
+	if verr != nil {
+		rep.fail("package-call-policy", verr.Error())
+		return finish(rep, h)
+	}
 
 	account, aerr := runOracleDescribe(oracle, module)
 	if aerr != nil {
 		rep.fail("account", "the module answers no account: "+aerr.Error())
+		return finish(rep, h)
 	} else if err := accountMatchesStaged(dir, cfg, account); err != nil {
 		rep.fail("account", err.Error())
+		return finish(rep, h)
 	} else {
 		rep.verified("account", "the module's aiii-plugin-describe equals the packaged descriptors, one file per interface")
 	}
@@ -371,7 +405,7 @@ Case file shape:
 		}
 	}
 
-	reply, herr := w.Invoke(`"hostile-1"`, "harness.undeclared", nil, *timeout)
+	reply, herr := h.invokeCase(w.Invoke, `"hostile-1"`, "harness.undeclared", nil, *timeout)
 	switch {
 	case herr != nil:
 		rep.fail("hostile", "an undeclared operation broke the session: "+herr.Error())
@@ -418,7 +452,7 @@ func runCase(rep *report, h *harness, w *workerdrive.Worker, i int, path string,
 		want = "succeeded"
 	}
 	started := time.Now()
-	reply, err := w.Invoke(fmt.Sprintf(`"case-%d"`, i+1), c.Operation, withOperatorAct(withHostClock(c.Arguments), c.OperatorAct, c.Name), timeout)
+	reply, err := h.invokeCase(w.Invoke, fmt.Sprintf(`"case-%d"`, i+1), c.Operation, withOperatorAct(withHostClock(c.Arguments), c.OperatorAct, c.Name), timeout)
 	if err != nil {
 		rep.fail("case "+name, err.Error())
 		return

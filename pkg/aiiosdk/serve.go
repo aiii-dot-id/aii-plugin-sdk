@@ -3,11 +3,11 @@
 package aiiosdk
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"unicode"
@@ -128,28 +128,69 @@ func (t *stdioTransport) hostInvokeNative(params []byte) ([]byte, error) {
 	id := t.nextID.Add(1)
 	req := append([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"invoke.call","params":`, id)), params...)
 	req = append(req, '}')
-	if err := WriteFrame(t.out, req, MaxControlFrameBytes); err != nil {
+	w := frameWriteCount{out: t.out}
+	err := WriteFrame(&w, req, MaxControlFrameBytes)
+	if w.n != FrameHeaderBytes+len(req) {
 		return nil, fmt.Errorf("aiiosdk: write hostcall: %w", err)
 	}
+	var reply []byte
+	if err == nil {
+		reply, err = t.readHostReply(id)
+	}
+	if err != nil {
+
+		return nil, &hostCallError{msg: err.Error(), outcome: ErrOutcomeUnknown, cause: err}
+	}
+	return reply, nil
+}
+
+type frameWriteCount struct {
+	out io.Writer
+	n   int
+}
+
+func (w *frameWriteCount) Write(p []byte) (int, error) {
+	n, err := w.out.Write(p)
+	w.n += n
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+func (t *stdioTransport) readHostReply(id uint64) ([]byte, error) {
 	frame, err := ReadFrame(t.in, MaxControlFrameBytes)
 	if err != nil {
 		return nil, fmt.Errorf("aiiosdk: read hostcall reply: %w", err)
 	}
-	var reply struct {
-		ID     json.RawMessage `json:"id"`
-		Result json.RawMessage `json:"result"`
-		Error  json.RawMessage `json:"error"`
-	}
-	if err := json.Unmarshal(frame, &reply); err != nil {
-		return nil, fmt.Errorf("aiiosdk: hostcall reply is not an object: %w", err)
-	}
 
-	var gotID uint64
-	if err := json.Unmarshal(reply.ID, &gotID); err != nil || gotID != id {
-		return nil, fmt.Errorf("aiiosdk: hostcall reply id %s does not match request %d", reply.ID, id)
+	if err := ValidateStrict(frame); err != nil {
+		return nil, fmt.Errorf("aiiosdk: invalid hostcall reply envelope: %w", err)
 	}
-	if len(reply.Error) > 0 {
-		return reply.Error, nil
+	m, ok := objectMembers(frame)
+	if !ok {
+		return nil, fmt.Errorf("aiiosdk: hostcall reply is not an object")
 	}
-	return reply.Result, nil
+	version, _ := decodeJSONString(memberByKey(m, "jsonrpc"))
+	if version != "2.0" || memberByKey(m, "method") != nil {
+		return nil, fmt.Errorf("aiiosdk: expected a JSON-RPC 2.0 response to the hostcall")
+	}
+	rawID := memberByKey(m, "id")
+	gotID, err := strconv.ParseUint(string(rawID), 10, 64)
+	if err != nil || gotID != id {
+		return nil, fmt.Errorf("aiiosdk: hostcall reply id %s does not match request %d", rawID, id)
+	}
+	result, rpcError := memberByKey(m, "result"), memberByKey(m, "error")
+	if (result == nil) == (rpcError == nil) {
+		return nil, fmt.Errorf("aiiosdk: hostcall reply must have exactly one result or error")
+	}
+	value := result
+	if rpcError != nil {
+		value = rpcError
+	}
+	fields, ok := objectMembers(value)
+	if !ok || hostErrorShape(fields) != (rpcError != nil) {
+		return nil, fmt.Errorf("aiiosdk: hostcall reply value does not match its result or error member")
+	}
+	return value, nil
 }

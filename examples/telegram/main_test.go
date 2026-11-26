@@ -120,14 +120,15 @@ func (c httpCall) query() url.Values {
 // records arrivals once by id, as the host's inbound record does
 // (ON CONFLICT(id) DO NOTHING).
 type standIn struct {
-	t        *testing.T
-	handle   string
-	kv       map[string]string
-	kvWrites []string
-	telegram func(httpCall) brokerReply
-	calls    []httpCall
-	recorded map[string]string
-	extra    map[string]any // more settings values (the send window's)
+	t          *testing.T
+	handle     string
+	kv         map[string]string
+	kvWrites   []string
+	failNextKV string
+	telegram   func(httpCall) brokerReply
+	calls      []httpCall
+	recorded   map[string]string
+	extra      map[string]any // more settings values (the send window's)
 }
 
 func (h *standIn) answer(params json.RawMessage) brokerReply {
@@ -141,6 +142,10 @@ func (h *standIn) answer(params json.RawMessage) brokerReply {
 	}
 	var target struct{ Key, URL string }
 	_ = json.Unmarshal(p.Target, &target)
+	if h.failNextKV != "" && p.Operation == h.failNextKV {
+		h.failNextKV = ""
+		return failedWith("FIXTURE_STORAGE_FAULT", nil, "")
+	}
 	switch p.Operation {
 	case "settings.get":
 		values := map[string]any{}

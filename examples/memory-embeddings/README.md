@@ -6,10 +6,11 @@ A memory through the identity's own embeddings provider:
 one. It requests `ring4.kv` and `model.embeddings`; the operator grants
 `kv` and `embeddings` and names an embeddings model on the provider.
 
-    aiisdk build && aiisdk test -grant kv -grant embeddings
+    aiisdk build
+    aiisdk test -grant kv -grant embeddings
+    aiisdk test -grant kv -grant embeddings -simulate-publisher-embeddings -cases tests-simulated
 
-Under `aiisdk test` the vectors come from a hashed-words stand-in —
-enough to prove store-and-recall, nothing about meaning.
+The default run checks the host’s refusal for an unsigned package. Host embeddings require a publisher-proven tier. The explicit simulation tests the plugin’s store and recall logic with local hashed-word vectors and temporary KV. Each simulated result carries a notice identifying its scope.
 
 Each memory is stored with the model that embedded it, and a recall
 compares only the memories of the model that embedded the query: a

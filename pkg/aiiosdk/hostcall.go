@@ -3,6 +3,7 @@ package aiiosdk
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -26,6 +27,10 @@ type InvokeResult struct {
 func (r *InvokeResult) Succeeded() bool { return r.Status == "succeeded" }
 
 func InvokeCall(operation string, target, arguments any) (*InvokeResult, error) {
+	return invokeCall(operation, target, arguments, false)
+}
+
+func invokeCall(operation string, target, arguments any, acceptOpaque bool) (*InvokeResult, error) {
 	if operation == "" {
 		return nil, fmt.Errorf("aiiosdk: InvokeCall requires an operation")
 	}
@@ -47,13 +52,39 @@ func InvokeCall(operation string, target, arguments any) (*InvokeResult, error) 
 		params = append(params, `,"arguments":`...)
 		params = append(params, raw...)
 	}
+	if acceptOpaque {
+		params = append(params, `,"accept_result_encoding":"opaque-v1"`...)
+	}
 	params = append(params, '}')
+	if len(params) > MaxControlFrameBytes {
+		return nil, ErrFrameTooLarge
+	}
 
 	reply, err := hostInvokeCallRaw(params)
 	if err != nil {
+		if acceptOpaque && errors.Is(err, ErrOutcomeUnknown) {
+			return nil, unreadableBufferedReply(operation, err)
+		}
 		return nil, err
 	}
-	return decodeHostReply(reply)
+	if len(reply) > MaxControlFrameBytes {
+		if acceptOpaque {
+			return nil, unreadableBufferedReply(operation, ErrFrameTooLarge)
+		}
+		return nil, ErrFrameTooLarge
+	}
+	res, err := decodeHostReply(reply)
+	if acceptOpaque && res == nil && err != nil {
+		if _, denied := AsDenied(err); !denied {
+			return nil, unreadableBufferedReply(operation, err)
+		}
+	}
+	return res, err
+}
+
+func hostErrorShape(members []member) bool {
+	return memberByKey(members, "code") != nil && memberByKey(members, "message") != nil &&
+		memberByKey(members, "status") == nil && memberByKey(members, "ok") == nil && memberByKey(members, "success") == nil
 }
 
 func decodeHostReply(reply []byte) (*InvokeResult, error) {
@@ -69,18 +100,16 @@ func decodeHostReply(reply []byte) (*InvokeResult, error) {
 		return nil, fmt.Errorf("aiiosdk: host reply is not a JSON object")
 	}
 
-	codeRaw := memberByKey(members, "code")
-	msgRaw := memberByKey(members, "message")
 	statusRaw := memberByKey(members, "status")
 	okRaw := memberByKey(members, "ok")
 	successRaw := memberByKey(members, "success")
 
-	if codeRaw != nil && msgRaw != nil && statusRaw == nil && okRaw == nil && successRaw == nil {
-		code, err := strconv.Atoi(string(codeRaw))
+	if hostErrorShape(members) {
+		code, err := strconv.Atoi(string(memberByKey(members, "code")))
 		if err != nil {
 			return nil, fmt.Errorf("aiiosdk: error object code is not an integer")
 		}
-		msg, ok := decodeJSONString(msgRaw)
+		msg, ok := decodeJSONString(memberByKey(members, "message"))
 		if !ok {
 			return nil, fmt.Errorf("aiiosdk: error object message is not a string")
 		}
@@ -178,14 +207,22 @@ func (KVClient) Put(key, value string) (KVPutResult, error) {
 }
 
 func (KVClient) Get(key string) (string, bool, error) {
-	res, err := InvokeCall("kv.get", map[string]any{"key": key}, nil)
+	res, err := invokeCall("kv.get", map[string]any{"key": key}, nil, true)
 	if err != nil {
 		if oe, ok := asOperationError(err); ok && oe.ReasonCode == "KV_NOT_FOUND" {
 			return "", false, nil
 		}
 		return "", false, err
 	}
-	value, ok := Object(res.OperationResult).String("value")
+	or := Object(res.OperationResult)
+	data, err := opaqueResultBytes(or, "kv_value")
+	if err != nil {
+		return "", false, err
+	}
+	if data != nil {
+		return string(data), true, nil
+	}
+	value, ok := or.String("value")
 	if !ok {
 		return "", false, fmt.Errorf("aiiosdk: kv.get result carries no value string")
 	}
@@ -310,6 +347,8 @@ type HTTPResult struct {
 	Location    string
 	Body        json.RawMessage
 
+	OpaqueBody []byte
+
 	Effect string
 
 	RetryAfterS *int64
@@ -337,7 +376,7 @@ func (c HTTPClient) Delete(url string, opts *HTTPOptions) (HTTPResult, error) {
 
 func (HTTPClient) do(op, url string, opts *HTTPOptions) (HTTPResult, error) {
 	var out HTTPResult
-	res, err := InvokeCall(op, map[string]any{"url": url}, opts.args(false))
+	res, err := invokeCall(op, map[string]any{"url": url}, opts.args(false), true)
 	if res != nil && len(res.OperationResult) > 0 {
 		or := Object(res.OperationResult)
 		if n, ok := or.Int("http_status"); ok {
@@ -353,12 +392,60 @@ func (HTTPClient) do(op, url string, opts *HTTPOptions) (HTTPResult, error) {
 	if res != nil && len(res.ExternalReceipt) > 0 {
 		out.Effect, _ = Object(res.ExternalReceipt).String("effect")
 	}
+	if res != nil {
+		if oe, ok := AsOperationError(err); ok && oe.Status == "failed" && out.Status < 400 && out.Effect == "performed" &&
+			(oe.ReasonCode == "RESULT_ENCODING_UNSUPPORTED" || oe.ReasonCode == "NET_RESPONSE_TOO_LARGE") {
+
+			err = unreadableBufferedReply(op, err)
+		}
+		data, decodeErr := opaqueResultBytes(Object(res.OperationResult), "http_body")
+		if decodeErr != nil {
+			out.Body = nil
+			if err != nil {
+				return out, fmt.Errorf("%s: %w", decodeErr, err)
+			}
+			return out, unreadableBufferedReply(op, decodeErr)
+		}
+		if data == nil && err == nil && out.Body == nil {
+			return out, unreadableBufferedReply(op, fmt.Errorf("aiiosdk: buffered HTTP response carries no body"))
+		}
+		if data != nil {
+			out.OpaqueBody = data
+			out.Body = json.RawMessage("null")
+			if ValidateStrict(data) == nil {
+				out.Body = data
+			}
+		}
+	}
 	return out, err
 }
 
+type unreadableMutationError struct{ cause error }
+
+func (e *unreadableMutationError) Error() string {
+	return "aiiosdk: mutation outcome unavailable from host reply; check before retrying: " + e.cause.Error()
+}
+func (e *unreadableMutationError) Unwrap() error { return e.cause }
+
+func unreadableBufferedReply(operation string, cause error) error {
+	switch operation {
+	case "http.post", "http.put", "http.patch", "http.delete":
+		return &unreadableMutationError{cause}
+	default:
+		return fmt.Errorf("aiiosdk: operation outcome unavailable from host reply: %w", cause)
+	}
+}
+
 func EffectUnknown(err error) bool {
-	oe, ok := asOperationError(err)
-	return ok && oe.ReasonCode == "NET_EFFECT_UNKNOWN"
+	for e := err; e != nil; e = unwrapOnce(e) {
+		switch v := e.(type) {
+		case *unreadableMutationError:
+			return true
+		case *OperationError:
+			return v.ReasonCode == "NET_EFFECT_UNKNOWN"
+		}
+	}
+	return false
 }
 
 type HTTPStream struct {

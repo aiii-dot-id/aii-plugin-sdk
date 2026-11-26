@@ -46,6 +46,10 @@ type AcceleratorProfile struct {
 	StartupMS    *int64 `json:"startup_ms,omitempty"`
 	SessionLimit int    `json:"session_limit"`
 	Fallback     string `json:"fallback"`
+
+	SessionMemoryBytes int64 `json:"session_memory_bytes,omitempty"`
+
+	SessionDeviceMemoryBytes *int64 `json:"session_device_memory_bytes,omitempty"`
 }
 
 type ModelDecl struct {
@@ -130,6 +134,14 @@ func validateModelPath(dest string) error {
 }
 
 func ValidateAcceleratorProfile(variantID string, p *AcceleratorProfile) error {
+	return validateAcceleratorProfile(variantID, p, false)
+}
+
+func ValidateEngineAcceleratorProfile(variantID string, p *AcceleratorProfile) error {
+	return validateAcceleratorProfile(variantID, p, true)
+}
+
+func validateAcceleratorProfile(variantID string, p *AcceleratorProfile, engine bool) error {
 	if p == nil {
 		return nil
 	}
@@ -159,8 +171,8 @@ func ValidateAcceleratorProfile(variantID string, p *AcceleratorProfile) error {
 			}
 		}
 	}
-	if p.MemoryBytes <= 0 || p.SessionLimit <= 0 {
-		return fmt.Errorf("variant %s: accelerator memory_bytes and session_limit are declared, positive numbers", variantID)
+	if err := p.checkMemory(variantID, engine); err != nil {
+		return err
 	}
 
 	if p.DeviceMemoryBytes != nil && *p.DeviceMemoryBytes < 0 {
@@ -171,6 +183,31 @@ func ValidateAcceleratorProfile(variantID string, p *AcceleratorProfile) error {
 	}
 	if p.Fallback != "none" && p.Fallback != "reported" {
 		return fmt.Errorf("variant %s: accelerator fallback is \"none\" or \"reported\" — never taken silently", variantID)
+	}
+	return nil
+}
+
+func (p *AcceleratorProfile) checkMemory(variantID string, engine bool) error {
+	if !engine {
+		if p.SessionMemoryBytes != 0 || p.SessionDeviceMemoryBytes != nil {
+			return fmt.Errorf("variant %s: accelerator session_memory_bytes and session_device_memory_bytes are an engine's; a plugin's profile declares memory_bytes for its sessions", variantID)
+		}
+		if p.MemoryBytes <= 0 || p.SessionLimit <= 0 {
+			return fmt.Errorf("variant %s: accelerator memory_bytes and session_limit are declared, positive numbers", variantID)
+		}
+		return nil
+	}
+	switch {
+	case p.SessionLimit != 0:
+		return fmt.Errorf("variant %s: an engine's set declares no session_limit; the engine block's max_sessions is the one number of sessions", variantID)
+	case p.MemoryBytes <= 0 || p.SessionMemoryBytes <= 0:
+		return fmt.Errorf("variant %s: an engine's set declares memory_bytes (one process's own) and session_memory_bytes (each session's), positive numbers", variantID)
+	case p.DeviceMemoryBytes != nil && p.SessionDeviceMemoryBytes == nil:
+		return fmt.Errorf("variant %s: an engine's set that declares device_memory_bytes declares session_device_memory_bytes beside it (0 for none)", variantID)
+	case p.DeviceMemoryBytes == nil && p.SessionDeviceMemoryBytes != nil:
+		return fmt.Errorf("variant %s: session_device_memory_bytes is declared beside device_memory_bytes alone", variantID)
+	case p.SessionDeviceMemoryBytes != nil && *p.SessionDeviceMemoryBytes < 0:
+		return fmt.Errorf("variant %s: session_device_memory_bytes is a reservation in bytes (0 for none)", variantID)
 	}
 	return nil
 }
@@ -235,6 +272,14 @@ func ValidateModels(decls []ModelDecl) error {
 }
 
 func AcceleratorJSON(variants []AuthorVariant) ([]byte, bool, error) {
+	return acceleratorJSON(variants, false)
+}
+
+func EngineAcceleratorJSON(variants []AuthorVariant) ([]byte, bool, error) {
+	return acceleratorJSON(variants, true)
+}
+
+func acceleratorJSON(variants []AuthorVariant, engine bool) ([]byte, bool, error) {
 	out := map[string]interface{}{}
 	for _, v := range variants {
 		if v.Accelerator == nil {
@@ -242,6 +287,13 @@ func AcceleratorJSON(variants []AuthorVariant) ([]byte, bool, error) {
 		}
 		p := v.Accelerator
 		entry := map[string]interface{}{"os": p.OS, "arch": p.Arch, "backend": p.Backend, "precision": p.Precision, "models": stringList(p.Models), "memory_bytes": p.MemoryBytes, "session_limit": p.SessionLimit, "fallback": p.Fallback}
+		if engine {
+			delete(entry, "session_limit")
+			entry["session_memory_bytes"] = p.SessionMemoryBytes
+			if p.SessionDeviceMemoryBytes != nil {
+				entry["session_device_memory_bytes"] = *p.SessionDeviceMemoryBytes
+			}
+		}
 		if len(p.RequiredAccelerators) > 0 {
 			entry["required_accelerators"] = stringList(p.RequiredAccelerators)
 		}

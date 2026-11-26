@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -27,8 +28,9 @@ const (
 )
 
 type pendingBatch struct {
-	IDs  []string `json:"ids"`
-	Next string   `json:"next"`
+	IDs    []string `json:"ids"`
+	Next   string   `json:"next"`
+	LastMS int64    `json:"last_ms,omitempty"`
 }
 
 type mailState struct {
@@ -63,12 +65,16 @@ func loadState() (mailState, error) {
 	} else if ok {
 		s.lastMS, _ = strconv.ParseInt(v, 10, 64)
 	}
+
+	if s.pend.Next != "" && s.pend.LastMS == 0 && s.lastMS > 0 {
+		s.pend.LastMS, s.lastMS = s.lastMS, 0
+	}
 	return s, nil
 }
 
 func (s mailState) save() error {
 	pend, _ := json.Marshal(s.pend)
-	for _, kv := range [][2]string{{cursorKey, s.cursor}, {pendingKey, string(pend)}, {lastKey, strconv.FormatInt(s.lastMS, 10)}} {
+	for _, kv := range [][2]string{{cursorKey, s.cursor}, {lastKey, strconv.FormatInt(s.lastMS, 10)}, {pendingKey, string(pend)}} {
 		if _, err := sdk.KV.Put(kv[0], kv[1]); err != nil {
 			return kvFailed(err)
 		}
@@ -76,9 +82,9 @@ func (s mailState) save() error {
 	return nil
 }
 
-func (s *mailState) confirm(recorded []string) {
+func (s *mailState) confirm(recorded []string) bool {
 	if s.pend.Next == "" {
-		return
+		return false
 	}
 	held := map[string]bool{}
 	for _, id := range recorded {
@@ -86,10 +92,11 @@ func (s *mailState) confirm(recorded []string) {
 	}
 	for _, id := range s.pend.IDs {
 		if !held[id] {
-			return
+			return false
 		}
 	}
-	s.cursor, s.pend = s.pend.Next, pendingBatch{}
+	s.cursor, s.lastMS, s.pend = s.pend.Next, s.pend.LastMS, pendingBatch{}
+	return true
 }
 
 func recordedIn(a sdk.Object) []string {
@@ -272,7 +279,12 @@ func syncMailbox(handle string, recorded []string) (taken, error) {
 	if err != nil {
 		return taken{}, err
 	}
-	st.confirm(recorded)
+	if st.confirm(recorded) {
+
+		if err := st.save(); err != nil {
+			return taken{}, err
+		}
+	}
 	if st.cursor == "" {
 
 		who, err := profile(handle)
@@ -292,6 +304,7 @@ func syncMailbox(handle string, recorded []string) (taken, error) {
 	var out taken
 	next := st.cursor
 	var stopped error
+	lastOffered := st.lastMS
 walk:
 	for _, r := range records {
 		room := maxArrivals - len(out.arrivals)
@@ -303,15 +316,15 @@ walk:
 		if len(take) > room {
 			take, cut = take[:room], len(take)-room
 		}
+		var batch []sdk.Arrival
+		recordLast := lastOffered
 		for _, id := range take {
-			a, skip, err := arrivalOf(handle, id, &st)
+			a, err := arrivalOf(handle, id, &recordLast)
 			if err != nil {
 				out.more, stopped = true, err
 				break walk
 			}
-			if !skip {
-				out.arrivals = append(out.arrivals, a)
-			}
+			batch = append(batch, a)
 		}
 		if cut > 0 {
 			n, err := noticeArrival(handle, "cut-"+r.id, fmt.Sprintf("Gmail's history record %s added %d messages to the inbox at once, more than one call takes in: %d of them were not read. Search Gmail for `in:inbox` to find them.", r.id, len(r.ids), cut))
@@ -319,8 +332,10 @@ walk:
 				out.more, stopped = true, err
 				break walk
 			}
-			out.arrivals = append(out.arrivals, n)
+			batch = append(batch, n)
 		}
+		out.arrivals = append(out.arrivals, batch...)
+		lastOffered = recordLast
 		next = r.id
 	}
 	if stopped != nil && len(out.arrivals) == 0 {
@@ -340,7 +355,7 @@ walk:
 		for _, a := range out.arrivals {
 			ids = append(ids, a.ID)
 		}
-		st.pend = pendingBatch{IDs: ids, Next: next}
+		st.pend = pendingBatch{IDs: ids, Next: next, LastMS: lastOffered}
 	}
 	return out, st.save()
 }
@@ -397,26 +412,60 @@ func noticeArrival(handle, id, text string) (sdk.Arrival, error) {
 	return sdk.Arrival{ID: id, From: who.address, Body: "[a notice from the gmail plugin, not a person's mail] " + text}, nil
 }
 
-func arrivalOf(handle, id string, st *mailState) (a sdk.Arrival, skip bool, err error) {
-	res, ferr := fetch(handle, id, fullTimeout)
-	if ended(res, ferr) == answered && (res.Status == 404 || res.Status == 400) {
-		return a, true, nil
+func missingMessage(res sdk.HTTPResult, err error) bool {
+	if ended(res, err) != answered || res.Status != 404 {
+		return false
 	}
-	if f := readFailed(res, ferr, nothingRead); f != nil {
-		return a, false, f
+	detail := sdk.Object(res.Body).Object("error")
+	code, ok := detail.Int("code")
+	if !ok || code != 404 {
+		return false
 	}
-	m := sdk.Object(res.Body)
-	if ms, _ := strconv.ParseInt(str(m, "internalDate"), 10, 64); ms > st.lastMS {
-		st.lastMS = ms
+	if str(detail, "status") == "NOT_FOUND" {
+		return true
 	}
-	return arrivalFrom(m), false, nil
+	reasons, _ := sdk.ObjectArray(detail.Raw("errors"))
+	for _, r := range reasons {
+		if str(r, "reason") == "notFound" {
+			return true
+		}
+	}
+	return false
 }
 
-func arrivalFrom(m sdk.Object) sdk.Arrival {
+func arrivalOf(handle, id string, lastOffered *int64) (sdk.Arrival, error) {
+	res, err := fetch(handle, id, fullTimeout)
+	if missingMessage(res, err) {
+		noticeID := "missing:" + id
+
+		if len(noticeID) > 128 {
+			noticeID = fmt.Sprintf("missing:sha256:%x", sha256.Sum256([]byte(id)))
+		}
+		return noticeArrival(handle, noticeID, fmt.Sprintf("Gmail reports inbox message %s was not found. Its contents could not be read.", id))
+	}
+	if f := readFailed(res, err, nothingRead); f != nil {
+		return sdk.Arrival{}, f
+	}
+	m := sdk.Object(res.Body)
+	if res.Status != 200 || str(m, "id") != id || strings.TrimSpace(str(m.Object("payload"), "mimeType")) == "" {
+		return sdk.Arrival{}, sdk.Fail(remoteFailed, fmt.Sprintf("Gmail's response did not identify full message %s; that message has not been handed over.", id))
+	}
+	if ms, _ := strconv.ParseInt(str(m, "internalDate"), 10, 64); ms > *lastOffered {
+		*lastOffered = ms
+	}
+	return arrivalFrom(m)
+}
+
+func arrivalFrom(m sdk.Object) (sdk.Arrival, error) {
 	head := m.Object("payload")
 	var b parts
-	b.walk(head, 0)
-	text, _ := b.text()
+	if !b.walk(head, 0) {
+		return sdk.Arrival{}, sdk.Fail(remoteFailed, fmt.Sprintf("Gmail message %s has an incomplete MIME structure; this record will be retried.", str(m, "id")))
+	}
+	text, source, complete := b.text()
+	if !complete {
+		return sdk.Arrival{}, sdk.Fail(remoteFailed, fmt.Sprintf("Gmail message %s has unreadable inline text (%s); this record will be retried.", str(m, "id"), source))
+	}
 	fromHeader := textHeader(head, "From")
 	from := addressIn(fromHeader)
 	if from == "" {
@@ -446,7 +495,7 @@ func arrivalFrom(m sdk.Object) sdk.Arrival {
 	} else {
 		w.WriteString(boundedText(text, str(m, "id")))
 	}
-	return sdk.Arrival{ID: str(m, "id"), From: from, Body: w.String()}
+	return sdk.Arrival{ID: str(m, "id"), From: from, Body: w.String()}, nil
 }
 
 func boundedText(text, id string) string {
@@ -495,7 +544,7 @@ func deliveryReport(head sdk.Object, b *parts) string {
 	if b.dsn == nil {
 		return "A delivery report this plugin could not classify (its delivery-status part is missing); read as ordinary text is all there is — gmail.read shows it.\n"
 	}
-	text, _ := partText(b.dsn)
+	text, _, _ := partText(b.dsn)
 	groups := dsnGroups(text)
 	subject := originalSubject(b)
 	var lines []string
@@ -577,7 +626,7 @@ func originalSubject(b *parts) string {
 	if b.original == nil {
 		return ""
 	}
-	text, _ := partText(b.original)
+	text, _, _ := partText(b.original)
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "subject") {
 			return strings.TrimSpace(v)
@@ -599,7 +648,11 @@ func profile(handle string) (who, error) {
 	if str(p, "historyId") == "" {
 		return who{}, sdk.Fail(remoteFailed, "Gmail's profile names no history id — nothing was read")
 	}
-	return who{address: str(p, "emailAddress"), history: str(p, "historyId")}, nil
+	address := str(p, "emailAddress")
+	if strings.TrimSpace(address) == "" {
+		return who{}, sdk.Fail(remoteFailed, "Gmail's profile names no mailbox address for the arrival")
+	}
+	return who{address: address, history: str(p, "historyId")}, nil
 }
 
 func (st *mailState) rebaseline(handle string) (taken, error) {
@@ -626,18 +679,17 @@ func (st *mailState) rebaseline(handle string) (taken, error) {
 		hits = hits[:maxArrivals]
 	}
 	var out taken
+	lastOffered := st.lastMS
 	for i := len(hits) - 1; i >= 0; i-- {
 		id := str(hits[i], "id")
 		if !isID(id) {
 			continue
 		}
-		a, skip, err := arrivalOf(handle, id, st)
+		a, err := arrivalOf(handle, id, &lastOffered)
 		if err != nil {
 			return taken{}, err
 		}
-		if !skip {
-			out.arrivals = append(out.arrivals, a)
-		}
+		out.arrivals = append(out.arrivals, a)
 	}
 	notice := fmt.Sprintf("[a notice from the gmail plugin, not a person's mail] Gmail no longer holds this mailbox's history from cursor %s (it keeps about a week), so mail could not be read in order. The inbox's mail since %s was searched for instead (%s): %d message(s) follow", st.cursor, since, q, len(out.arrivals))
 	if found > maxArrivals {
@@ -648,7 +700,7 @@ func (st *mailState) rebaseline(handle string) (taken, error) {
 	for _, a := range out.arrivals {
 		ids = append(ids, a.ID)
 	}
-	st.pend = pendingBatch{IDs: ids, Next: now.history}
+	st.pend = pendingBatch{IDs: ids, Next: now.history, LastMS: lastOffered}
 	return out, st.save()
 }
 

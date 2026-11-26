@@ -336,3 +336,28 @@ func TestARefusalCarriesTheReceiptsDetail(t *testing.T) {
 		t.Fatalf("a reply's own reason was replaced: %#v", err)
 	}
 }
+
+func TestInvokeCallChecksEncodedSizeBeforeDispatch(t *testing.T) {
+	const empty = `{"operation":"kv.get","target":{"key":""}}`
+	for _, size := range []int{MaxControlFrameBytes - 1, MaxControlFrameBytes, MaxControlFrameBytes + 1} {
+		calls := 0
+		withHost(t, func(params []byte) ([]byte, error) {
+			calls++
+			if len(params) != size {
+				t.Fatalf("dispatch length %d, want %d", len(params), size)
+			}
+			return []byte(denyAllReply), nil
+		})
+		// One quote costs two encoded bytes. Checking the input string's
+		// length instead of the actual params misses the oversize case.
+		key := `"` + strings.Repeat("k", size-len(empty)-2)
+		_, err := InvokeCall("kv.get", map[string]any{"key": key}, nil)
+		if size > MaxControlFrameBytes {
+			if !errors.Is(err, ErrFrameTooLarge) || calls != 0 {
+				t.Fatalf("oversize params: calls=%d err=%v", calls, err)
+			}
+		} else if d, ok := AsDenied(err); !ok || d.ReasonCode != "POLICY_DENY" || calls != 1 {
+			t.Fatalf("admitted size %d: calls=%d err=%v", size, calls, err)
+		}
+	}
+}
