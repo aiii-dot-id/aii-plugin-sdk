@@ -204,6 +204,14 @@ exact-release quartet (package/manifest hashes, per-file schema and
 artifact hashes) from the staged bytes, and writes
 `dist/helloworld-0.1.0.aiiospkg`. It is **unsigned — trust tier T0**.
 
+The same staged tree gives the same `package_hash` and `manifest_hash`
+on every supported Go release. The `.aiiospkg` file's own bytes can
+differ: the file is that tree compressed by the Go release that built
+`aiisdk`, and Go releases do not all write the same compressed bytes
+(Go 1.27 writes a different file than Go 1.25 and 1.26). To ask whether
+two builds are the same package, compare the two hashes, not a checksum
+of the file.
+
 ## 6. Prove it: verify and run on the host
 
 The one-command form is `aiisdk test`: it builds, packages, verifies with
